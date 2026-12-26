@@ -1,171 +1,205 @@
-"""Runs the tool against a fake camera that replays X-T100 replies."""
+"""Runs the tool against a fake camera."""
 
+import http.client
+import json
 import os
 import pathlib
-import socket
-import struct
+import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
-import urllib.request
 
-DATA = pathlib.Path(__file__).parent / "data"
-CONTROL, EVENTS, STREAM = 55740, 55741, 55742
-JPEG = b"\xff\xd8" + bytes(range(256)) * 40 + b"\xff\xd9"  # opaque to the tool
-CAPABILITIES = bytes.fromhex((DATA / "x-t100-capabilities.hex").read_text())
-STATUS = bytes.fromhex((DATA / "x-t100-status.hex").read_text())
-THIRDS = range(-15, 16)
+from fake_camera import JPEG, FakeCamera
+
+PORT = 18899
 
 
-class FakeCamera:
-    def __init__(self):
-        self.status = bytearray(STATUS)
-        self.exposure = -2  # in thirds, as recorded
-        self.requests = []
-        self.events = None
-        self.connections = 0
-        for port, handler in (
-            (CONTROL, self.control),
-            (EVENTS, self.accept_events),
-            (STREAM, self.stream),
-        ):
-            server = socket.create_server(("127.0.0.1", port))
-            threading.Thread(target=self.serve, args=(server, handler), daemon=True).start()
-
-    @staticmethod
-    def serve(server, handler):
-        while True:
-            connection, _ = server.accept()
-            try:
-                handler(connection)
-            except OSError:
-                pass
-
-    @staticmethod
-    def send(connection, payload):
-        connection.sendall(struct.pack("<I", len(payload) + 4) + payload)
-
-    @staticmethod
-    def receive(connection):
-        prefix = connection.recv(4, socket.MSG_WAITALL)
-        if len(prefix) < 4:
-            return None
-        return connection.recv(struct.unpack("<I", prefix)[0] - 4, socket.MSG_WAITALL)
-
-    def set_property(self, code, value):
-        for offset in range(10, len(self.status), 6):
-            if struct.unpack_from("<H", self.status, offset)[0] == code:
-                struct.pack_into("<I", self.status, offset + 2, value & 0xFFFFFFFF)
-
-    def accept_events(self, connection):
-        self.events = connection
-
-    def stream(self, connection):
-        with connection:
-            number = 0
-            while True:
-                self.send(connection, struct.pack("<II", 0, number) + bytes(6) + JPEG)
-                number += 1
-                time.sleep(0.02)
-
-    def control(self, connection):
-        self.connections += 1
-        with connection:
-            self.receive(connection)  # hello
-            if self.connections == 1:  # the user has not confirmed the client yet
-                self.send(connection, struct.pack("<II", 5, 0x2019))
-                return
-            self.send(connection, struct.pack("<I", 2) + bytes(60))
-            code = None
-            while (request := self.receive(connection)) is not None and len(request) >= 8:
-                index, kind, number = struct.unpack_from("<HHI", request)
-                payload = request[8:]
-                self.requests.append((kind, payload))
-                data = struct.pack("<HHI", 2, kind, number)
-                if kind == 0x1016 and index == 1:
-                    code = struct.unpack_from("<H", payload)[0]
-                    continue
-                if kind == 0x1016 and len(payload) == 4:
-                    self.set_property(code, struct.unpack("<I", payload)[0])
-                elif kind == 0x902E:
-                    self.exposure += 1 if payload[0] else -1
-                    assert self.exposure in THIRDS
-                    self.set_property(0x5010, round(self.exposure * 1000 / 3))
-                elif kind == 0x902B:
-                    self.send(connection, data + CAPABILITIES[8:])
-                elif kind == 0x1015:
-                    is_status = payload[:2] == b"\x12\xd2"
-                    self.send(connection, data + (bytes(self.status[8:]) if is_status else bytes(4)))
-                elif kind == 0x100E:
-                    self.send(self.events, b"event 1")
-                    self.send(self.events, b"event 2")
-                elif kind == 0x9022:
-                    self.send(connection, data + JPEG)
-                self.send(connection, struct.pack("<HHI", 3, 0x2001, number))
-                if kind == 0x9022:
-                    self.send(self.events, b"event 3")
-
-
-def wait_until(condition, what, timeout=10):
+def wait_until(condition, what, timeout=15):
     deadline = time.monotonic() + timeout
-    while not condition():
+    while not (result := condition()):
         if time.monotonic() > deadline:
             raise AssertionError(f"timed out: {what}")
         time.sleep(0.05)
+    return result
 
 
-def main():
-    tool = str(pathlib.Path(sys.argv[1]).resolve())
-    camera = FakeCamera()
-    with tempfile.TemporaryDirectory() as name:
-        directory = pathlib.Path(name)
-        output_path = directory / "output.txt"
-        with output_path.open("wb") as output:
-            process = subprocess.Popen(
-                [tool],
-                cwd=directory,
-                stdin=subprocess.PIPE,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                env={**os.environ, "FCWT_CAMERA_IP": "127.0.0.1"},
-            )
-            commands = (
-                "info", "connect", "connect", "set_iso abc", "set_iso 800",
-                "set_exposure_compensation 1", "shutter", "nonsense", "live",
-            )  # fmt: skip
-            process.stdin.write("".join(f"{c}\n" for c in commands).encode())
-            process.stdin.flush()
-            try:
-                wait_until(lambda: b"live view: http" in output_path.read_bytes(), "live view")
-                with urllib.request.urlopen("http://127.0.0.1:8899/stream", timeout=5) as stream:
-                    assert stream.read(len(JPEG) * 3).count(JPEG) >= 1, "no intact frame"
-                process.stdin.close()
-                assert process.wait(20) == 0, f"exit code {process.returncode}"
-            except BaseException:
-                process.kill()
-                print(output_path.read_text(errors="replace"))
-                raise
+def request(method, path, body=None, **headers):
+    connection = http.client.HTTPConnection("127.0.0.1", PORT, timeout=20)
+    headers = {name.replace("_", "-"): value for name, value in headers.items()}
+    connection.request(method, path, body, headers)
+    response = connection.getresponse()
+    return response.status, response.read()
 
-        text = output_path.read_text()
+
+def status():
+    code, body = request("GET", "/api/status")
+    assert code == 200
+    return json.loads(body)
+
+
+class Tests:
+    def __init__(self, tool, directory):
+        self.tool = tool
+        self.directory = directory
+        self.environment = {**os.environ, "FCWT_CAMERA_IP": "127.0.0.1", "HOME": str(directory)}
+        self.camera = FakeCamera()
+
+    def command(self, *words, ok=True):
+        result = subprocess.run(
+            [self.tool, "--port", str(PORT), *map(str, words)],
+            env=self.environment, capture_output=True, text=True, timeout=60,
+        )  # fmt: skip
+        assert (result.returncode == 0) == ok, f"{words}: {result}"
+        return result.stdout + result.stderr
+
+    def shell(self):
+        commands = (
+            "info", "connect", "connect", "set_iso abc", "set_iso 800",
+            "set_exposure_compensation 1", "film_simulation classic chrome", "nonsense",
+        )  # fmt: skip
+        result = subprocess.run(
+            [self.tool], input="".join(f"{c}\n" for c in commands), cwd=self.directory,
+            env=self.environment, capture_output=True, text=True, timeout=60,
+        )  # fmt: skip
+        assert result.returncode == 0, result
         for expected in (
             "Not connected, use connect first",
-            "Camera refused the registration",
+            "refused the registration",
             "Classic Chrome (11)",
             "Usage: set_iso <iso>",
             "ISO:    800",
             "Exposure Compensation: 1.0",
+            "Film Simulation: Classic Chrome",
             "Unrecognized command: nonsense",
         ):
-            assert expected in text, f"missing in output: {expected}\n{text}"
-        assert (directory / "thumb.jpg").read_bytes() == JPEG, "thumbnail differs"
+            assert expected in result.stdout, f"missing in output: {expected}\n{result.stdout}"
+        kinds = [kind for kind, _ in self.camera.requests]
+        assert kinds.count(0x902E) == 5, "steps from -0.7 to +1.0"
+        assert kinds[-1] == 0x1003, "the tool has to say goodbye"
 
-    kinds = [kind for kind, _ in camera.requests]
-    assert kinds.count(0x902E) == 5, "steps from -0.7 to +1.0"
-    assert kinds[-1] == 0x1003, "the tool has to say goodbye"
-    print("all tests passed")
+    def security(self):
+        ok = {"Host": f"127.0.0.1:{PORT}"}
+        token = (self.directory / f".fuji-cam-wifi-tool-{PORT}").read_text()
+        taken = len(self.camera.exposures)
+        for headers in (
+            {},
+            {"X-Token": "wrong"},
+            {"X-Token": token, "Host": "evil.example"},
+            {"X-Token": token, "Origin": "http://evil.example"},
+        ):
+            assert request("POST", "/api/command", "shutter", **{**ok, **headers})[0] == 403, headers
+        assert request("GET", "/api/command?shutter")[0] == 405
+        assert request("GET", "/api/frame", Sec_Fetch_Site="cross-site")[0] == 403
+        assert request("GET", "/", Host="evil.example")[0] == 403
+        assert request("POST", "/api/command", X_Token=token, Content_Length="70000")[0] == 413
+        assert len(self.camera.exposures) == taken, "a forbidden request took a picture"
+        code, page = request("GET", "/")
+        assert code == 200 and token.encode() in page
+
+    def live(self):
+        code, frame = request("GET", "/api/frame")
+        assert code == 200 and frame == JPEG
+        connection = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
+        connection.request("GET", "/stream")
+        assert connection.getresponse().read(len(JPEG) * 3).count(JPEG) >= 1
+
+    def pictures(self):
+        self.command("shutter")
+        assert request("GET", "/api/preview") == (200, JPEG)
+        path = pathlib.Path(self.command("download").strip())
+        assert path.read_bytes() == self.camera.pictures[-1], "wrong picture"
+        assert self.command("download").strip() == str(path), "downloaded twice"
+        self.command("save_pictures", "on")
+        self.command("shutter")
+        self.command("save_pictures", "off")
+        newest = self.directory / "pictures" / f"DSCF{len(self.camera.pictures):04}.JPG"
+        assert newest.read_bytes() == self.camera.pictures[-1]
+        assert not list((self.directory / "pictures").glob("*.part"))
+
+        self.camera.focus_fails = True
+        assert "could not focus" in self.command("shutter", ok=False)
+        self.camera.focus_fails = False
+
+    def bracketing(self):
+        before = len(self.camera.exposures)
+        original = self.camera.exposure
+        self.command("bracket", 5, 1)
+        assert [e - original for e in self.camera.exposures[before:]] == [0, -3, 3, -6, 6]
+        assert self.camera.exposure == original, "compensation has not been restored"
+        assert "range" in self.command("bracket", 9, 2, ok=False)
+        self.camera.focus_fails = True
+        self.command("bracket", 3, 1, ok=False)
+        self.camera.focus_fails = False
+        assert self.camera.exposure == original
+
+    def timelapse(self):
+        before = len(self.camera.exposures)
+        self.command("timelapse", 3, 1)
+        self.command("timelapse", 3, 1, ok=False)
+        wait_until(lambda: not status()["timelapse"]["active"], "time-lapse")
+        assert len(self.camera.exposures) == before + 3
+        self.command("timelapse", 100, 1)
+        self.command("cancel")
+        assert not status()["timelapse"]["active"]
+
+    def reconnect(self):
+        self.command("timelapse", 5, 1)
+        time.sleep(0.5)
+        connections = self.camera.connections
+        self.camera.drop()
+        wait_until(lambda: self.camera.connections > connections, "reconnect")
+        wait_until(lambda: status()["state"] == "connected", "connected again")
+        assert request("GET", "/api/frame")[0] == 200, "live view after reconnecting"
+        wait_until(lambda: not status()["timelapse"]["active"], "time-lapse after reconnecting")
+        assert status()["timelapse"]["taken"] >= 2
+
+        self.command("disconnect")
+        assert status()["state"] == "disconnected"
+        assert self.camera.requests[-1][0] == 0x1003
+        self.command("connect")
+
+    def silence(self):
+        """A camera that stops answering must not block the tool forever."""
+        self.camera.silent = True
+        started = time.monotonic()
+        self.command("shutter", ok=False)
+        assert time.monotonic() - started < 25
+        self.camera.silent = False
+        wait_until(lambda: status()["state"] == "connected", "connected after silence")
+
+    def run(self):
+        self.shell()
+        assert "Not running" in self.command("shutter", ok=False)
+        server = subprocess.Popen(
+            [self.tool, "--port", str(PORT), "--no-browser", "serve"],
+            cwd=self.directory, env=self.environment, stdout=(self.directory / "log").open("w"),
+            stderr=subprocess.STDOUT, text=True,
+        )  # fmt: skip
+        os.chdir(self.directory)
+        try:
+            token = self.directory / f".fuji-cam-wifi-tool-{PORT}"
+            wait_until(token.exists, "web interface")
+            assert token.stat().st_mode & 0o077 == 0, "others can read the token"
+            wait_until(lambda: status()["state"] == "connected", "connection")
+            assert status()["settings"]["iso"]["value"] == 800
+            for test in (
+                self.security, self.live, self.pictures, self.bracketing,
+                self.timelapse, self.reconnect, self.silence,
+            ):  # fmt: skip
+                started = time.monotonic()
+                test()
+                print(f"{test.__name__}: ok ({time.monotonic() - started:.1f} s)", flush=True)
+            server.send_signal(signal.SIGTERM)
+            assert server.wait(15) == 0, "exit code"
+            assert not token.exists()
+        except BaseException:
+            server.kill()
+            print("\n".join((self.directory / "log").read_text().splitlines()[-60:]))
+            raise
 
 
 if __name__ == "__main__":
-    main()
+    with tempfile.TemporaryDirectory() as name:
+        Tests(str(pathlib.Path(sys.argv[1]).resolve()), pathlib.Path(name).resolve()).run()
+        os.chdir("/")

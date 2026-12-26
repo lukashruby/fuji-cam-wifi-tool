@@ -1,0 +1,4 @@
+// Generated from tool/web/index.html
+
+extern char const web_page[];
+char const web_page[] = R"~~~~(@WEB_PAGE@)~~~~";

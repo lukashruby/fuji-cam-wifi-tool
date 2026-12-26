@@ -11,6 +11,8 @@ namespace {
 
 std::atomic<log_level> current_level{log_level::debug};
 
+thread_local int quiet_scopes = 0;
+
 constexpr std::string_view name(log_level level) {
   switch (level) {
     case log_level::error: return "ERROR";
@@ -26,7 +28,13 @@ constexpr std::string_view name(log_level level) {
 
 void set_log_level(log_level level) { current_level = level; }
 
-bool log_enabled(log_level level) { return level <= current_level.load(); }
+bool log_enabled(log_level level) {
+  if (quiet_scopes > 0 && level > log_level::warn) return false;
+  return level <= current_level.load();
+}
+
+quiet_scope::quiet_scope() { ++quiet_scopes; }
+quiet_scope::~quiet_scope() { --quiet_scopes; }
 
 void log_line(log_level level, std::string_view text) {
   if (!log_enabled(level)) return;

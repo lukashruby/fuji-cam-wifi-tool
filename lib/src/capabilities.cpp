@@ -150,11 +150,12 @@ std::vector<capability> parse_capabilities(byte_view packet) {
   return result;
 }
 
-void print(std::vector<capability> const& capabilities) {
-  print_out("camera capabilities:\n");
+std::string to_text(std::vector<capability> const& capabilities) {
+  std::string out;
+  out += "camera capabilities:\n";
 
   for (auto const& cap : capabilities) {
-    print_out("\t{}{}:\n", to_string(cap.code), cap.writable ? "" : " (immutable)");
+    out += std::format("\t{}{}:\n", to_string(cap.code), cap.writable ? "" : " (immutable)");
 
     switch (cap.code) {
       case property::exposure_compensation:
@@ -165,27 +166,30 @@ void print(std::vector<capability> const& capabilities) {
       case property::recmode_enable:
       case property::white_balance:
         for (auto const value : cap.values)
-          print_out("\t\t{} {}\n", describe_value(cap, value), value_flag(cap, value));
+          out += std::format("\t\t{} {}\n", describe_value(cap, value), value_flag(cap, value));
         break;
 
       case property::iso:
-        for (auto const value : cap.values) print_out("\t\t{}\n", to_string(iso_level{value}));
+        for (auto const value : cap.values)
+          out += std::format("\t\t{}\n", to_string(iso_level{value}));
         break;
 
       case property::shutter_speed:
-        print_out("\t\tvalue: {}\n", to_string(shutter_speed{cap.current_value}));
+        out += std::format("\t\tvalue: {}\n", to_string(shutter_speed{cap.current_value}));
         break;
 
       default:
         if (cap.value_form == form::range) {
-          print_out("\t\t    min: {}\n", signed_value(cap.type, cap.min_value));
-          print_out("\t\t    max: {}\n", signed_value(cap.type, cap.max_value));
-          print_out("\t\t    step: {}\n", signed_value(cap.type, cap.step_size));
+          out += std::format("\t\t    min: {}\n", signed_value(cap.type, cap.min_value));
+          out += std::format("\t\t    max: {}\n", signed_value(cap.type, cap.max_value));
+          out += std::format("\t\t    step: {}\n", signed_value(cap.type, cap.step_size));
         } else {
-          for (auto const value : cap.values) print_out("\t\t{}\n", signed_value(cap.type, value));
+          for (auto const value : cap.values)
+            out += std::format("\t\t{}\n", signed_value(cap.type, value));
         }
     }
   }
+  return out;
 }
 
 }  // namespace fcwt

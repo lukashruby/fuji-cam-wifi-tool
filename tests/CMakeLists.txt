@@ -11,6 +11,6 @@ if(NOT WIN32)
     add_test(NAME fake_camera
       COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/fake_camera_test.py
         $<TARGET_FILE:fuji_cam_wifi_tool>)
-    set_tests_properties(fake_camera PROPERTIES TIMEOUT 60)
+    set_tests_properties(fake_camera PROPERTIES TIMEOUT 120)
   endif()
 endif()

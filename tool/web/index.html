@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fuji remote</title>
+<style>
+:root { color-scheme: dark; --bg: #141414; --panel: #1f1f1f; --line: #353535; --text: #ececec; --dim: #a0a0a0; --accent: #e8483f; --ok: #6fbf73; }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; display: grid; grid-template-columns: minmax(0, 1fr) 340px; background: var(--bg); color: var(--text); font: 15px/1.4 system-ui, sans-serif; }
+main { display: flex; flex-direction: column; height: 100vh; position: sticky; top: 0; }
+#view { flex: 1; min-height: 0; position: relative; display: grid; place-items: center; container-type: size; }
+canvas#picture { width: min(100cqw, 100cqh * var(--ratio, 1.333)); background: #000; cursor: crosshair; }
+#empty { position: absolute; color: var(--dim); text-align: center; padding: 24px; }
+#bar { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; padding: 10px 16px; border-top: 1px solid var(--line); }
+aside { background: var(--panel); border-left: 1px solid var(--line); padding: 16px; display: flex; flex-direction: column; gap: 18px; }
+section { display: grid; gap: 10px; }
+h2 { font-size: 13px; font-weight: 600; margin: 0; color: var(--dim); }
+label.row, .row { display: grid; grid-template-columns: 110px minmax(0, 1fr); align-items: center; gap: 8px; }
+button, select, input[type=number] { font: inherit; color: inherit; background: #2b2b2b; border: 1px solid var(--line); border-radius: 6px; padding: 7px 10px; min-width: 0; width: 100%; }
+button { cursor: pointer; }
+button:hover:not(:disabled) { background: #383838; }
+button:disabled, select:disabled { opacity: .45; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#shutter { background: var(--accent); border-color: var(--accent); color: #fff; font-size: 18px; font-weight: 600; padding: 14px; }
+#shutter:hover:not(:disabled) { background: #f15a51; }
+.steps { display: grid; grid-template-columns: 40px minmax(0, 1fr) 40px; gap: 6px; align-items: center; text-align: center; font-variant-numeric: tabular-nums; }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.check { display: flex; gap: 8px; align-items: center; }
+.check input { accent-color: var(--accent); }
+#state::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--dim); margin-right: 8px; }
+#state.connected::before { background: var(--ok); }
+#state.connecting::before { background: #e0a83a; }
+#message { min-height: 1.4em; color: #ff9d96; overflow-wrap: anywhere; }
+#preview { width: 100%; border-radius: 6px; display: block; }
+#histogram { width: 160px; height: 48px; background: #000; border-radius: 4px; }
+.dim { color: var(--dim); }
+[hidden] { display: none !important; }
+@media (max-width: 820px) { body { grid-template-columns: minmax(0, 1fr); } main { height: auto; position: static; } #view { flex: none; height: 67vw; } aside { border-left: 0; border-top: 1px solid var(--line); } }
+</style>
+</head>
+<body>
+<main>
+  <div id="view">
+    <canvas id="picture" width="640" height="480" aria-label="Live view, click to focus"></canvas>
+    <div id="empty">Start wireless communication on the camera and join its Wi-Fi network.</div>
+  </div>
+  <div id="bar">
+    <canvas id="histogram" width="256" height="48" aria-label="Histogram"></canvas>
+    <label class="check"><input type="checkbox" id="grid"> Grid</label>
+    <label class="check"><input type="checkbox" id="peaking"> Focus peaking</label>
+    <label class="check"><input type="checkbox" id="clipping"> Clipping</label>
+    <span class="dim" id="facts"></span>
+  </div>
+</main>
+<aside>
+  <section>
+    <div id="state">Disconnected</div>
+    <button id="connect">Connect</button>
+    <div id="message" role="status"></div>
+  </section>
+  <section>
+    <button id="shutter" data-command="shutter">Take picture</button>
+    <div class="pair">
+      <button id="record">Record movie</button>
+      <button data-command="unlock_focus" id="unlock">Release focus</button>
+    </div>
+  </section>
+  <section id="exposure">
+    <h2>Exposure</h2>
+    <div class="row"><span>Shutter</span><div class="steps"><button data-command="shutter_speed -1" aria-label="Longer exposure">−</button><span id="shutter_speed">–</span><button data-command="shutter_speed 1" aria-label="Shorter exposure">+</button></div></div>
+    <div class="row"><span>Aperture</span><div class="steps"><button data-command="aperture -1" aria-label="Lower f-number">−</button><span id="aperture">–</span><button data-command="aperture 1" aria-label="Higher f-number">+</button></div></div>
+    <div class="row"><span>Compensation</span><div class="steps"><button data-command="exposure_compensation -1" aria-label="Darker">−</button><span id="exposure_compensation">–</span><button data-command="exposure_compensation 1" aria-label="Brighter">+</button></div></div>
+    <label class="row"><span>ISO</span><select id="iso"></select></label>
+  </section>
+  <section>
+    <h2>Look</h2>
+    <label class="row"><span>Film</span><select id="film_simulation"></select></label>
+    <label class="row"><span>White balance</span><select id="white_balance"></select></label>
+    <label class="row"><span>Flash</span><select id="flash"></select></label>
+    <label class="row"><span>Self-timer</span><select id="timer"></select></label>
+  </section>
+  <section>
+    <h2>Time-lapse</h2>
+    <div class="pair">
+      <label>Pictures <input type="number" id="lapse_count" min="1" max="100000" value="100"></label>
+      <label>Every (s) <input type="number" id="lapse_interval" min="1" max="86400" value="10"></label>
+    </div>
+    <button id="lapse">Start time-lapse</button>
+    <div class="dim" id="lapse_status" hidden></div>
+  </section>
+  <section>
+    <h2>Bracketing</h2>
+    <div class="pair">
+      <label>Pictures <select id="bracket_frames"><option>3<option>5<option>7<option>9</select></label>
+      <label>Step (EV) <select id="bracket_step"><option>0.3<option>0.7<option selected>1<option>1.3<option>1.7<option>2</select></label>
+    </div>
+    <button id="bracket">Take bracketed pictures</button>
+  </section>
+  <section>
+    <h2>Pictures</h2>
+    <label class="check"><input type="checkbox" id="save_pictures"> Download every picture in full size</label>
+    <button data-command="download">Download the latest picture</button>
+    <div class="dim" id="last_file"></div>
+    <img id="preview" alt="Last picture" hidden>
+  </section>
+</aside>
+<script>
+"use strict";
+const token = "{{TOKEN}}";
+const $ = id => document.getElementById(id);
+const picture = $("picture"), context = picture.getContext("2d");
+const analysis = document.createElement("canvas"), analyzer = analysis.getContext("2d", {willReadFrequently: true});
+const overlay = document.createElement("canvas");
+const lists = {iso: "iso", film_simulation: "film_simulation", white_balance: "white_balance", flash: "flash", timer: "timer"};
+const columns = 15, rows = 9;  // 13 x 7 focus points and a border
+let status = {state: "disconnected", settings: {}, options: {}, focus: {}, timelapse: {}};
+let previewId = 0, lastFrame = 0;
+
+async function command(text) {
+  $("message").textContent = "";
+  try {
+    const response = await fetch("/api/command", {method: "POST", headers: {"X-Token": token}, body: text});
+    if (response.status === 403) $("message").textContent = "The tool has been restarted, reload this page.";
+    else if (!response.ok) $("message").textContent = (await response.text()).trim();
+  } catch { $("message").textContent = "The tool is not running."; }
+  await refresh();
+}
+
+function fill(select, options, current) {
+  const key = JSON.stringify(options);
+  if (select.dataset.options !== key) {
+    select.dataset.options = key;
+    select.replaceChildren(...options.map(o => new Option(o.label, o.value)));
+  }
+  if (!current || document.activeElement === select && select.dataset.busy) return;
+  if (!options.some(o => o.value === current.value)) {
+    if (![...select.options].some(o => o.value === String(current.value))) select.add(new Option(current.label, current.value));
+  }
+  select.value = current.value;
+}
+
+function show() {
+  const connected = status.state === "connected", s = status.settings, lapse = status.timelapse;
+  $("state").className = status.state;
+  $("state").textContent = connected ? (status.activity ? `Connected, ${status.activity}` : "Connected")
+    : status.state === "connecting" ? "Connecting…" : "Disconnected";
+  $("connect").textContent = status.state === "disconnected" ? "Connect" : "Disconnect";
+  if (!connected && status.problem) $("message").textContent = status.problem;
+  document.querySelectorAll("[data-command], #record, #lapse, #bracket, aside select").forEach(e => e.disabled = !connected);
+  $("lapse").disabled = !connected && !lapse.active;
+  for (const [id, key] of Object.entries(lists)) fill($(id), status.options[key] || [], s[key]);
+  for (const id of ["shutter_speed", "aperture", "exposure_compensation"]) $(id).textContent = s[id] ? s[id].label : "–";
+  $("record").textContent = status.recording ? "Stop recording" : "Record movie";
+  $("save_pictures").checked = status.save_pictures;
+  $("last_file").textContent = status.last_file ? `Saved ${status.last_file}` : "";
+  $("facts").textContent = connected ? [s.shooting_mode?.label, s.focus_mode?.label, s.battery && `Battery: ${s.battery.label}`,
+    s.pictures_left && `${s.pictures_left.label} pictures left`].filter(Boolean).join(" · ") : "";
+  $("lapse").textContent = lapse.active ? "Stop time-lapse" : "Start time-lapse";
+  $("lapse_status").hidden = !lapse.total;
+  $("lapse_status").textContent = `${lapse.taken} of ${lapse.total} taken` + (lapse.missed ? `, ${lapse.missed} missed` : "") + (lapse.active ? `, next in ${lapse.next_in} s` : "");
+  if (status.preview !== previewId && status.preview) {
+    previewId = status.preview;
+    $("preview").src = `/api/preview?id=${previewId}`;
+    $("preview").hidden = false;
+  }
+}
+
+async function refresh() {
+  try {
+    status = await (await fetch("/api/status")).json();
+  } catch {
+    status = {...status, state: "disconnected", problem: "The tool is not running."};
+  }
+  show();
+}
+
+function analyze(image) {
+  const w = analysis.width = 320, h = analysis.height = Math.round(320 * image.height / image.width);
+  analyzer.drawImage(image, 0, 0, w, h);
+  const data = analyzer.getImageData(0, 0, w, h).data, luma = new Uint8Array(w * h), bins = new Uint32Array(256);
+  for (let i = 0; i < luma.length; ++i) bins[luma[i] = (data[4*i] * 54 + data[4*i+1] * 183 + data[4*i+2] * 19) >> 8]++;
+
+  const histogram = $("histogram"), g = histogram.getContext("2d"), top = Math.max(...bins.subarray(1, 255), 1);
+  g.clearRect(0, 0, 256, 48);
+  g.fillStyle = "#d8d8d8";
+  bins.forEach((n, x) => { const height = Math.min(48, 46 * n / top); g.fillRect(x, 48 - height, 1, height); });
+
+  if (!$("peaking").checked && !$("clipping").checked) return;
+  overlay.width = w; overlay.height = h;
+  const o = overlay.getContext("2d"), marks = o.createImageData(w, h), stripe = Math.floor(performance.now() / 120);
+  const set = (i, r, g, b) => { marks.data[4*i] = r; marks.data[4*i+1] = g; marks.data[4*i+2] = b; marks.data[4*i+3] = 255; };
+  for (let y = 1; y < h - 1; ++y) for (let x = 1; x < w - 1; ++x) {
+    const i = y * w + x;
+    if ($("peaking").checked && Math.abs(luma[i+1] - luma[i-1]) + Math.abs(luma[i+w] - luma[i-w]) > 90) set(i, 255, 60, 50);
+    if ($("clipping").checked && (x + y + stripe) % 6 < 3) { if (luma[i] > 250) set(i, 255, 230, 0); else if (luma[i] < 4) set(i, 0, 130, 255); }
+  }
+  o.putImageData(marks, 0, 0);
+  context.imageSmoothingEnabled = false;
+  context.drawImage(overlay, 0, 0, picture.width, picture.height);
+}
+
+function draw(image) {
+  if (picture.width !== image.width || picture.height !== image.height) { picture.width = image.width; picture.height = image.height; picture.style.setProperty("--ratio", image.width / image.height); }
+  context.drawImage(image, 0, 0);
+  analyze(image);
+  const w = picture.width, h = picture.height;
+  if ($("grid").checked) {
+    context.strokeStyle = "rgba(255,255,255,.5)"; context.lineWidth = 1; context.beginPath();
+    for (const t of [1/3, 2/3]) { context.moveTo(w*t, 0); context.lineTo(w*t, h); context.moveTo(0, h*t); context.lineTo(w, h*t); }
+    context.stroke();
+  }
+  const f = status.focus;
+  if (f.x && f.y) {
+    context.strokeStyle = f.locked ? "#6fdc74" : "rgba(255,255,255,.8)"; context.lineWidth = 2;
+    context.strokeRect(f.x * w / columns, f.y * h / rows, w / columns, h / rows);
+  }
+}
+
+async function live() {
+  while (true) {
+    let drawn = false;
+    if (status.state === "connected" && !document.hidden) try {
+      const response = await fetch(`/api/frame?after=${lastFrame}`);
+      if (response.status === 200) {
+        lastFrame = response.headers.get("X-Frame-Number");
+        const image = await createImageBitmap(await response.blob());
+        draw(image); image.close(); drawn = true; $("empty").hidden = true;
+      }
+    } catch { /* shown by refresh */ }
+    if (status.state !== "connected") $("empty").hidden = false;
+    if (!drawn) await new Promise(resolve => setTimeout(resolve, 300));
+  }
+}
+
+document.querySelectorAll("[data-command]").forEach(b => b.addEventListener("click", () => command(b.dataset.command)));
+$("connect").addEventListener("click", () => command(status.state === "disconnected" ? "connect" : "disconnect"));
+$("record").addEventListener("click", () => command(status.recording ? "stop_record" : "start_record"));
+$("save_pictures").addEventListener("change", e => command(`save_pictures ${e.target.checked ? "on" : "off"}`));
+$("lapse").addEventListener("click", () => command(status.timelapse.active ? "cancel" : `timelapse ${$("lapse_count").value} ${$("lapse_interval").value}`));
+$("bracket").addEventListener("click", () => command(`bracket ${$("bracket_frames").value} ${$("bracket_step").value}`));
+for (const id of Object.keys(lists)) {
+  const select = $(id);
+  select.addEventListener("focus", () => select.dataset.busy = "1");
+  select.addEventListener("blur", () => delete select.dataset.busy);
+  select.addEventListener("change", () => { delete select.dataset.busy; command(`${id === "iso" ? "set_iso" : id} ${select.value}`); });
+}
+picture.addEventListener("click", e => {
+  if (status.state !== "connected") return;
+  const x = Math.floor(e.offsetX / picture.clientWidth * columns), y = Math.floor(e.offsetY / picture.clientHeight * rows);
+  command(`focus_point ${Math.min(13, Math.max(1, x))} ${Math.min(7, Math.max(1, y))}`);
+});
+document.addEventListener("keydown", e => {
+  if (e.code !== "Space" || e.repeat || e.target.closest("button, select, input")) return;
+  e.preventDefault();
+  if (status.state === "connected") command("shutter");
+});
+(async () => { while (true) { await refresh(); await new Promise(resolve => setTimeout(resolve, 1000)); } })();
+live();
+</script>
+</body>
+</html>
