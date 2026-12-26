@@ -2,13 +2,24 @@
 
 [![CI](https://github.com/lukashruby/fuji-cam-wifi-tool/actions/workflows/ci.yml/badge.svg)](https://github.com/lukashruby/fuji-cam-wifi-tool/actions/workflows/ci.yml)
 
-Remote control for Fujifilm X series cameras over Wi-Fi: change settings, take
-pictures and watch the live view in a browser or VLC. The protocol has been
-reverse-engineered.
+Remote control for Fujifilm X series cameras over Wi-Fi, from the browser, a
+shell or scripts. The protocol has been reverse-engineered.
+
+- live view with histogram, focus peaking, clipping warning and click to focus
+- exposure, ISO, film simulation, white balance and other settings
+- time-lapse and exposure bracketing
+- download of pictures in full size (JPEG)
+- reconnects when the connection is lost
 
 This is a fork of [hkr/fuji-cam-wifi-tool](https://github.com/hkr/fuji-cam-wifi-tool)
-with a live view that works without OpenCV, ported to C++23. Pictures are not
-downloaded in full resolution, only their previews.
+ported to C++23.
+
+## Status
+
+Developed with an X-T100. Connecting and the live view have been tried with the
+real camera. Everything else has only been tested with a simulated one so far,
+the download in particular follows [libfuji](https://github.com/petabyt/libfuji).
+Run `selftest` to find out what works with your camera; it takes five pictures.
 
 ## Build instructions
 
@@ -27,32 +38,32 @@ cmake -B build -DWITH_OPENCV=yes
 cmake --build build
 ```
 
-## Run the tool
+## Usage
 
-The tool fuji_cam_wifi_tool is an interactive shell (based on [linenoise](https://github.com/arangodb/linenoise-ng)) that can be used to send commands to the camera.
-Press tab to complete commands; a command with wrong arguments prints its usage.
-Use `-l 0` to `-l 5` to set the log level, the default 5 logs all traffic.
+1. Start wireless communication on the camera and join its Wi-Fi network.
+2. Run `./build/tool/fuji_cam_wifi_tool serve` and open http://127.0.0.1:8899/
+3. Confirm the connection on the camera, which is only needed the first time.
+   The tool calls itself "HackedClient".
 
-```
-./build/tool/fuji_cam_wifi_tool
-```
-Steps to connect the tool to the camera:
-- Start wireless communication on the camera (the X-T10 has a button for it)
-- Connect your computer to the camera's Wifi Access Point (in ad-hoc mode)
-- Send the `connect` command.
-- Press the `OK (Change)` button (only needed the first time, `fuji_cam_wifi_tool` connects as "HackedClient", see main.cpp)
-- On success the tool should print a lot of debug data and the current camera settings
-- Try taking a picture by sending "shutter"
+The space bar takes a picture. Downloaded pictures are stored in `./pictures`,
+use `--pictures <dir>` to change that. The web interface is only available on
+this computer and not on Windows.
 
-The camera is expected at 192.168.0.1, set `FCWT_CAMERA_IP` to use another address, e.g. of a machine that forwards ports 55740-55742 to the camera.
+While `serve` is running, other programs can send commands:
 
-## Live view
+    fuji_cam_wifi_tool shutter
+    fuji_cam_wifi_tool film_simulation classic chrome
+    fuji_cam_wifi_tool timelapse 100 10
+    fuji_cam_wifi_tool bracket 3 1
 
-`live` serves the live view on http://127.0.0.1:8899/ (no OpenCV needed, not available on Windows). To watch it in VLC open
+Without a command the tool starts an interactive shell with the same commands,
+completed with tab; `live` starts the web interface there. `--help` lists
+everything.
 
-    http://127.0.0.1:8899/stream
+VLC and OBS can open the live view as http://127.0.0.1:8899/stream
 
-`stream` stores every frame in the directory `out` instead. `stream_cv` opens a window; this does not work on macOS, where windows have to be created on the main thread.
+The camera is expected at 192.168.0.1, set `FCWT_CAMERA_IP` to use another
+address, e.g. of a machine that forwards ports 55740-55742 to the camera.
 
 ## Using live preview as a linux webcam
 
@@ -75,8 +86,11 @@ Opening up the v4l device in chrome or vlc should now show the same output, but 
     ctest --test-dir build --output-on-failure
 
 The tests parse replies recorded from an X-T100 and run the tool against a fake
-camera. They need the ports 55740-55742 and 8899 to be free. Format the code
-with clang-format, the CI checks it.
+camera. They need the ports 55740-55742 and 18899 to be free. Format the code
+with clang-format, the CI checks it. To try the tool without a camera:
+
+    python3 tests/fake_camera.py picture.jpg &
+    FCWT_CAMERA_IP=127.0.0.1 ./build/tool/fuji_cam_wifi_tool serve
 
 ## Wireshark debugging
 
