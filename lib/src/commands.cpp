@@ -3,6 +3,8 @@
 #include "comm.hpp"
 #include "log.hpp"
 
+#include <algorithm>
+
 namespace fcwt {
 
 namespace {
@@ -321,11 +323,12 @@ bool init_control_connection(native_socket const sockfd, char const* deviceName,
 
   uint8_t buffer[1024];
   size_t const receivedBytes = fuji_receive(sockfd, buffer);
-  uint8_t const message1_response_error[] = {0x05, 0x00, 0x00, 0x00,
-                                             0x19, 0x20, 0x00, 0x00};
+  log(LOG_INFO, string_format("hello response: %zu bytes ", receivedBytes)
+                    .append(hex_format(buffer, std::min(receivedBytes, sizeof(buffer)))));
 
-  if (receivedBytes == sizeof(message1_response_error) &&
-      memcmp(buffer, message1_response_error, receivedBytes) == 0) {
+  // PTP/IP: packet type 2 = init ack, 5 = init fail (followed by a reason code)
+  if (receivedBytes < 4 || buffer[0] == 0x05) {
+    log(LOG_ERROR, "Camera refused the registration, check its screen and retry");
     return false;
   }
 

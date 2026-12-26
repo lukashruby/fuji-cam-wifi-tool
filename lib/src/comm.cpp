@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <vector>
 #include <cstring>
+#include <cstdlib>
 #include <assert.h>
 
 #if FCWT_USE_BSD_SOCKETS
@@ -26,7 +27,12 @@
 
 namespace fcwt {
 
-const char* const server_ipv4_addr = "192.168.0.1";
+// FCWT_CAMERA_IP overrides the address (port forwarding, testing)
+static const char* camera_address() {
+  const char* const env = std::getenv("FCWT_CAMERA_IP");
+  return env && env[0] ? env : "192.168.0.1";
+}
+const char* const server_ipv4_addr = camera_address();
 
 namespace {
 #if FCWT_USE_WINSOCK
@@ -81,7 +87,7 @@ static void close_socket(native_socket sockfd)
 	{
 #if FCWT_USE_WINSOCK
 		closesocket(sockfd);
-#elif FCWT_USE_WINSOCK
+#elif FCWT_USE_BSD_SOCKETS
 		close(sockfd);
 #endif
 	}
@@ -129,6 +135,32 @@ static void set_nonblocking_io(native_socket sockfd, bool nonblocking)
 #endif
 }
 
+thread_local bool raw_log_enabled = true;
+
+// raw wire dump, long payloads (images) are truncated
+static void log_raw(char const* dir, native_socket fd, void const* data, size_t size) {
+  if (!raw_log_enabled || log_conf.level < LOG_DEBUG2) return;
+  size_t const shown = std::min<size_t>(size, 256);
+  auto const* const bytes = static_cast<unsigned char const*>(data);
+  std::string ascii;
+  for (size_t i = 0; i < shown; ++i)
+    ascii += bytes[i] >= ' ' && bytes[i] <= '~' ? static_cast<char>(bytes[i]) : '.';
+  log(LOG_DEBUG2, string_format("%s fd=%lld %zu bytes%s ", dir, (long long)fd, size,
+                                shown < size ? " (first 256)" : "")
+                      .append(hex_format(data, shown)).append(" |").append(ascii).append("|"));
+}
+
+#if FCWT_USE_BSD_SOCKETS
+static void log_local_address(native_socket fd) {
+  sockaddr_in local = {};
+  socklen_t len = sizeof(local);
+  char ip[INET_ADDRSTRLEN] = {};
+  if (getsockname(fd, reinterpret_cast<sockaddr*>(&local), &len) == 0 &&
+      inet_ntop(AF_INET, &local.sin_addr, ip, sizeof(ip)))
+    log(LOG_INFO, string_format("local address %s:%d", ip, ntohs(local.sin_port)));
+}
+#endif
+
 sock connect_to_camera(int port) {
   // TODO: proper error handling
 
@@ -149,14 +181,16 @@ sock connect_to_camera(int port) {
 #else
 #error need inet_pton
 #endif
-  connect(sockfd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa));
+  log(LOG_INFO, string_format("connecting to %s:%d", server_ipv4_addr, port));
+  if (connect(sockfd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0)
+    log(LOG_DEBUG2, string_format("connect(): %s", strerror(errno)));
 
   // timeout handling
   fd_set fdset;
   FD_ZERO(&fdset);
   FD_SET(sockfd, &fdset);
   struct timeval tv = {};
-  tv.tv_sec = 1;
+  tv.tv_sec = 5;
   tv.tv_usec = 0;
 
   if (select(static_cast<int>(sockfd + 1), NULL, &fdset, NULL, &tv) == 1) {
@@ -168,8 +202,14 @@ sock connect_to_camera(int port) {
       log(LOG_INFO, string_format("Connection esatablished %s:%d (%lld)",
                                   server_ipv4_addr, port, (long long) sockfd));
       set_nonblocking_io(sockfd, false);
+#if FCWT_USE_BSD_SOCKETS
+      log_local_address(sockfd);
+#endif
       return sockfd;
     }
+    log(LOG_ERROR, string_format("connect error %d: %s", so_error, strerror(so_error)));
+  } else {
+    log(LOG_ERROR, "connect timed out after 5 s");
   }
 
   log(LOG_ERROR, "Failed to connect");
@@ -189,6 +229,7 @@ static uint32_t from_fuji_size_prefix(uint32_t sizeBytes) {
 }
 
 void send_data(native_socket sockfd, void const* data, size_t sizeBytes) {
+  log_raw("TX", sockfd, data, sizeBytes);
   bool retry = false;
   do {
 #if FCWT_USE_BSD_SOCKETS
@@ -206,6 +247,7 @@ void send_data(native_socket sockfd, void const* data, size_t sizeBytes) {
 }
 
 void receive_data(native_socket sockfd, void* data, size_t sizeBytes) {
+  if (raw_log_enabled) log(LOG_DEBUG2, string_format("RX fd=%lld waiting for %zu bytes", (long long)sockfd, sizeBytes));
   while (sizeBytes > 0) {
 #if FCWT_USE_BSD_SOCKETS
     ssize_t const result = read(sockfd, data, sizeBytes);
@@ -214,7 +256,10 @@ void receive_data(native_socket sockfd, void* data, size_t sizeBytes) {
 #endif
     if (result < 0) {
       if (errno != EINTR) fatal_error("Failed to read data from socket\n");
+    } else if (result == 0) {
+      fatal_error("Camera closed the connection\n");
     } else {
+      log_raw("RX", sockfd, data, result);
       sizeBytes -= result;
       data = static_cast<char*>(data) + result;
     }

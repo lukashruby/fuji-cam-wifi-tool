@@ -4,12 +4,22 @@
 #include <stdlib.h>
 #include <algorithm>
 #include <string.h>
+#include <errno.h>
 #include <memory>
+#include <chrono>
+#include <ctime>
 
 namespace fcwt {
 
 void log(uint8_t level, std::string msg) {
-  if (level <= log_conf.level)
+  if (level <= log_conf.level) {
+    auto const now = std::chrono::system_clock::now();
+    std::time_t const t = std::chrono::system_clock::to_time_t(now);
+    int const ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        now.time_since_epoch()).count() % 1000);
+    char stamp[16] = {};
+    std::strftime(stamp, sizeof(stamp), "%H:%M:%S", std::localtime(&t));
+    printf("%s.%03d ", stamp, ms);
     switch(level) {
       case LOG_ERROR: {
         printf("[ERROR] %s\n", msg.c_str());
@@ -32,6 +42,8 @@ void log(uint8_t level, std::string msg) {
         break;
       }
     }
+    fflush(stdout);
+  }
 }
 
 std::string hex_format(void const* data, size_t const sizeBytes) {
@@ -83,7 +95,8 @@ void print_uint32(void const* data, size_t sizeBytes, append_newline anl) {
 }
 
 void fatal_error(char const* msg) {
-  perror(msg);
+  int const err = errno;
+  log(LOG_ERROR, string_format("%s (errno %d: %s)", msg, err, strerror(err)));
   abort();
 }
 

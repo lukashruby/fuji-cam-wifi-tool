@@ -40,6 +40,9 @@ class sock {
   operator native_socket() const;
 };
 
+// per-thread switch for the raw TX/RX dump
+extern thread_local bool raw_log_enabled;
+
 sock connect_to_camera(int port);
 
 void send_data(native_socket sockfd, void const* data, size_t sizeBytes);

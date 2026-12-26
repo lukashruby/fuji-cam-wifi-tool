@@ -102,7 +102,7 @@ size_t fuji_receive_log(native_socket sockfd, uint8_t(&data)[N]) {
   size_t size = fuji_receive(sockfd, data, N);
 
   std::string log_msg = string_format("receive %zu bytes ", size);
-  log(LOG_DEBUG, log_msg.append(hex_format(data, size)));
+  log(LOG_DEBUG, log_msg.append(hex_format(data, size < N ? size : N)));
   return size;
 }
 

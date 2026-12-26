@@ -8,6 +8,7 @@
 #include "log.hpp"
 #include "comm.hpp"
 #include "commands.hpp"
+#include "live.hpp"
 
 #include "linenoise.h"
 
@@ -239,7 +240,7 @@ char const* commandStrings[] = {"connect", "shutter", "stream",
                                 "film_simulation", "timer", "flash",
                                 "exposure_compensation", "set_exposure_compensation",
                                 "focus_point", "unlock_focus",
-                                "start_record", "stop_record",
+                                "start_record", "stop_record", "live",
 #ifdef WITH_OPENCV
                                 "stream_cv",
 #endif
@@ -266,6 +267,7 @@ enum class command {
   unlock_focus,
   start_record,
   stop_record,
+  live,
 #ifdef WITH_OPENCV
   stream_cv,
 #endif
@@ -314,7 +316,7 @@ std::vector<std::string> split(std::string const& str,
 }
 
 int main(int const argc, char const* argv[]) {
-  uint8_t log_level = LOG_DEBUG;
+  uint8_t log_level = LOG_DEBUG2;
   uint32_t cur_record_id = 0;
 
   if (argc > 1) {
@@ -332,6 +334,8 @@ int main(int const argc, char const* argv[]) {
   sock sockfd2;
   std::atomic<bool> imageStreamFlag(true);
   std::thread imageStreamThread;
+  std::thread liveThread;
+  std::atomic<bool> liveRunning(false);
 #ifdef WITH_OPENCV
   std::thread imageStreamCVThread;
 #endif
@@ -350,9 +354,10 @@ int main(int const argc, char const* argv[]) {
       case command::connect: {
         if (sockfd <= 0) {
           sockfd = connect_to_camera(control_server_port);
-          if (!init_control_connection(sockfd, "HackedClient", &caps))
+          if (!init_control_connection(sockfd, "HackedClient", &caps)) {
             log(LOG_ERROR, "failure\n");
-          else {
+            sockfd = sock();  // allow another connect attempt
+          } else {
             log(LOG_INFO, "Received camera capabilities");
             print(caps);
             if (current_settings(sockfd, settings)) {
@@ -384,6 +389,21 @@ int main(int const argc, char const* argv[]) {
             std::thread(([&]() { image_stream_cv_main(imageStreamFlag, v4l2lo_dev); }));
       } break;
 #endif
+
+      case command::live: {
+        if (sockfd <= 0) {
+          log(LOG_ERROR, "Not connected, use connect first");
+        } else if (liveRunning) {
+          log(LOG_INFO, string_format("already running: http://127.0.0.1:%d/", live_http_port));
+        } else {
+          if (liveThread.joinable()) liveThread.join();
+          liveRunning = true;
+          liveThread = std::thread([&]() {
+            live_view_main(imageStreamFlag);
+            liveRunning = false;
+          });
+        }
+      } break;
 
       case command::info: {
         if (current_settings(sockfd, settings))
@@ -625,6 +645,11 @@ int main(int const argc, char const* argv[]) {
 
       default: { log(LOG_ERROR, string_format("Unreconized command: %s", line.c_str())); }
     }
+  }
+
+  if (liveThread.joinable()) {
+    imageStreamFlag = false;
+    liveThread.join();
   }
 
   if (imageStreamThread.joinable()) {
