@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <format>
+#include <thread>
 #include <utility>
 
 #include "log.hpp"
@@ -132,6 +133,8 @@ using namespace std::chrono_literals;
 constexpr auto answer_timeout = 10s;
 constexpr auto confirmation_timeout = 60s;  // the user may have to press OK
 constexpr auto preview_timeout = 15s;
+constexpr auto busy_timeout = 8s;
+constexpr auto busy_interval = 150ms;
 
 // Properties and values that select what the connection is used for, the names
 // are from libfuji (https://github.com/petabyt/libfuji, MIT).
@@ -190,14 +193,31 @@ void camera::send(message const& msg) {
   control_.send_message(bytes);
 }
 
-bool camera::command(message const& msg) {
-  send(msg);
-  return is_success_response(msg.id, control_.receive_message());
+bool camera::succeeded(std::uint32_t id, byte_view packet) {
+  last_result_ = response_code(id, packet);
+  if (last_result_ != response_ok)
+    log(log_level::debug, "message {} refused with 0x{:04x}", id, last_result_);
+  return last_result_ == response_ok;
 }
 
-bool camera::command(message const& first, message const& second) {
-  send(first);
-  return command(second);
+bool camera::wait_while_busy(std::chrono::steady_clock::time_point deadline) {
+  if (last_result_ != response_busy || std::chrono::steady_clock::now() >= deadline) return false;
+  if (interrupt_ && interrupt_()) throw connection_error("interrupted");
+  std::this_thread::sleep_for(busy_interval);
+  // The camera seems to update its state only when it is asked for it.
+  quiet_scope const quiet;
+  current_settings();
+  return true;
+}
+
+bool camera::command(message_type type, byte_buffer payload) {
+  auto const deadline = std::chrono::steady_clock::now() + busy_timeout;
+  do {
+    auto const msg = make_message(type, payload);
+    send(msg);
+    if (succeeded(msg.id, control_.receive_message())) return true;
+  } while (wait_while_busy(deadline));
+  return false;
 }
 
 // The camera answers with a data packet followed by a response.
@@ -205,10 +225,10 @@ std::optional<byte_buffer> camera::query(message const& msg) {
   send(msg);
   auto data = control_.receive_message();
   if (is_response(data)) {
-    log(log_level::warn, "{} refused: {}", to_string(msg.type), hex_format(data));
+    succeeded(msg.id, data);
     return std::nullopt;
   }
-  if (!is_success_response(msg.id, control_.receive_message())) return std::nullopt;
+  if (!succeeded(msg.id, control_.receive_message())) return std::nullopt;
   return data;
 }
 
@@ -220,8 +240,14 @@ std::optional<std::uint32_t> camera::get(std::uint16_t code) {
 }
 
 bool camera::set_raw(std::uint16_t code, byte_buffer value) {
-  auto const first = make_message(message_type::two_part, le_bytes(code));
-  return command(first, make_followup(first, std::move(value)));
+  auto const deadline = std::chrono::steady_clock::now() + busy_timeout;
+  do {
+    auto const first = make_message(message_type::two_part, le_bytes(code));
+    send(first);
+    send(make_followup(first, value));
+    if (succeeded(first.id, control_.receive_message())) return true;
+  } while (wait_while_busy(deadline));
+  return false;
 }
 
 std::optional<std::vector<capability>> camera::connect(std::string_view client_name,
@@ -242,7 +268,7 @@ std::optional<std::vector<capability>> camera::connect(std::string_view client_n
     return std::nullopt;
   }
 
-  command(make_message(message_type::start, {0x01, 0x00, 0x00, 0x00}));
+  command(message_type::start, {0x01, 0x00, 0x00, 0x00});
   set_raw(client_state, le_bytes16(client_state_remote));
   get(remote_version);
   set_raw(remote_version, le_bytes(supported_remote_version));
@@ -255,7 +281,9 @@ std::optional<std::vector<capability>> camera::connect(std::string_view client_n
 void camera::start_remote() {
   auto const request = make_message(message_type::camera_remote, byte_buffer(8));
   remote_id_ = request.id;
-  if (!command(request)) throw connection_error("the camera did not start remote control");
+  send(request);
+  if (!succeeded(request.id, control_.receive_message()))
+    throw connection_error("the camera did not start remote control");
 }
 
 void camera::connect_events() {
@@ -266,7 +294,7 @@ void camera::connect_events() {
 void camera::disconnect() {
   if (!is_connected()) return;
   log(log_level::info, "disconnecting");
-  command(make_message(message_type::stop));
+  command(message_type::stop);
   control_.send_message(le_bytes(0xffffffff));
   reset();
 }
@@ -288,14 +316,14 @@ bool camera::set(property code, std::uint32_t value) {
 }
 
 bool camera::step(adjustment what, direction where) {
-  return command(make_message(message_for(what), le_bytes(where == direction::increment ? 1 : 0)));
+  return command(message_for(what), le_bytes(where == direction::increment ? 1 : 0));
 }
 
 bool camera::set_focus_point(auto_focus_point point) {
-  return command(make_message(message_type::focus_point, {point.y, point.x, 0x02, 0x03}));
+  return command(message_type::focus_point, {point.y, point.x, 0x02, 0x03});
 }
 
-bool camera::unlock_focus() { return command(make_message(message_type::focus_unlock)); }
+bool camera::unlock_focus() { return command(message_type::focus_unlock); }
 
 std::optional<byte_buffer> camera::shutter(std::chrono::milliseconds exposure) {
   log(log_level::info, "shutter");
@@ -304,7 +332,7 @@ std::optional<byte_buffer> camera::shutter(std::chrono::milliseconds exposure) {
   timeout_scope const slow_control(control_, patience);
 
   while (events_.wait_readable(0ms)) events_.receive_message();  // leftovers
-  if (!command(make_message(message_type::shutter, byte_buffer(8)))) return std::nullopt;
+  if (!command(message_type::shutter, byte_buffer(8))) return std::nullopt;
 
   if (events_.is_open()) {
     // The preview is ready after the second event at the latest.
@@ -335,19 +363,20 @@ std::optional<byte_buffer> camera::shutter(std::chrono::milliseconds exposure) {
 std::optional<std::uint32_t> camera::start_record() {
   log(log_level::info, "start_record");
   auto const request = make_message(message_type::start_record, byte_buffer(8));
-  if (!command(request)) return std::nullopt;
+  send(request);
+  if (!succeeded(request.id, control_.receive_message())) return std::nullopt;
   return request.id;
 }
 
 bool camera::stop_record(std::uint32_t record_id) {
   log(log_level::info, "stop_record");
-  return command(make_message(message_type::stop_record, le_bytes(record_id)));
+  return command(message_type::stop_record, le_bytes(record_id));
 }
 
 std::uint32_t camera::enter_gallery() {
   log(log_level::info, "switching to the gallery");
   current_settings();
-  if (!command(make_message(message_type::end_remote, le_bytes(remote_id_))))
+  if (!command(message_type::end_remote, le_bytes(remote_id_)))
     log(log_level::warn, "the camera did not end remote control");
   set_raw(camera_state, le_bytes16(camera_state_remote));
   current_settings();

@@ -75,7 +75,7 @@ class Tests:
         ):
             assert expected in result.stdout, f"missing in output: {expected}\n{result.stdout}"
         kinds = [kind for kind, _ in self.camera.requests]
-        assert kinds.count(0x902E) == 5, "steps from -0.7 to +1.0"
+        assert self.camera.exposure == 3, "steps from -0.7 to +1.0"
         assert kinds[-1] == 0x1003, "the tool has to say goodbye"
 
     def security(self):
@@ -117,8 +117,12 @@ class Tests:
         assert newest.read_bytes() == self.camera.pictures[-1]
         assert not list((self.directory / "pictures").glob("*.part"))
 
+        self.command("set_iso", 400)  # keeps the camera busy for a moment
+        self.command("shutter")
+        assert self.camera.busy_answers > 0
+
         self.camera.focus_fails = True
-        assert "could not focus" in self.command("shutter", ok=False)
+        assert "cannot focus" in self.command("shutter", ok=False)
         self.camera.focus_fails = False
 
     def bracketing(self):

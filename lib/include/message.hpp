@@ -52,6 +52,14 @@ message make_followup(message const& first, byte_buffer payload);
 
 // Is this packet a response (and not data)?
 bool is_response(byte_view packet);
-bool is_success_response(std::uint32_t id, byte_view packet);
+
+// Result codes, see PTP
+inline constexpr std::uint16_t response_ok = 0x2001;
+inline constexpr std::uint16_t response_busy = 0x2019;
+
+// The result code of the response to message id, throws protocol_error if the
+// packet is something else. Responses may have parameters, e.g. the size of a
+// downloaded file.
+std::uint16_t response_code(std::uint32_t id, byte_view packet);
 
 }  // namespace fcwt

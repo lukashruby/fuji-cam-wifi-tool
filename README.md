@@ -46,7 +46,8 @@ cmake --build build
    The tool calls itself "HackedClient".
 
 The space bar takes a picture. Downloaded pictures are stored in `./pictures`,
-use `--pictures <dir>` to change that. The web interface is only available on
+use `--pictures <dir>` to change that. They are only in full size if RESIZE
+IMAGE FOR SMARTPHONE is turned off in the connection settings of the camera. The web interface is only available on
 this computer and not on Windows.
 
 While `serve` is running, other programs can send commands:

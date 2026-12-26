@@ -37,6 +37,9 @@ class camera {
   // Drops the connection.
   void reset() noexcept;
 
+  // Why the last command was refused, e.g. response_busy.
+  std::uint16_t last_result() const { return last_result_; }
+
   std::optional<current_properties> current_settings();
   bool set(property code, std::uint32_t value);
   bool step(adjustment what, direction where);
@@ -68,13 +71,17 @@ class camera {
   bool set_raw(std::uint16_t code, byte_buffer value);
 
   void send(message const& msg);
-  bool command(message const& msg);
-  bool command(message const& first, message const& second);
+  // Commands are repeated for a while if the camera is busy, which it is after
+  // changing a setting or while focusing.
+  bool command(message_type type, byte_buffer payload = {});
+  bool wait_while_busy(std::chrono::steady_clock::time_point deadline);
+  bool succeeded(std::uint32_t id, byte_view packet);
   std::optional<byte_buffer> query(message const& msg);
 
   tcp_socket control_;
   tcp_socket events_;
   interrupt_check interrupt_;
+  std::uint16_t last_result_ = response_ok;
   std::uint32_t remote_id_ = 0;  // id of the camera_remote message
 };
 

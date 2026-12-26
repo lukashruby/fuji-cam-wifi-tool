@@ -109,9 +109,18 @@ void test_messages() {
         "second part");
   check(make_message(message_type::stop).id != make_message(message_type::stop).id, "unique ids");
 
-  byte_buffer const ok = {3, 0, 1, 0x20, 4, 3, 2, 1};
-  check(is_success_response(0x01020304, ok), "success response");
-  check(!is_success_response(5, ok), "response to another message");
+  check(response_code(0x01020304, byte_buffer{3, 0, 1, 0x20, 4, 3, 2, 1}) == response_ok, "ok");
+  check(response_code(5, byte_buffer{3, 0, 0x19, 0x20, 5, 0, 0, 0}) == response_busy, "busy");
+  // the X-T100 adds the size after a download
+  check(response_code(5, byte_buffer{3, 0, 1, 0x20, 5, 0, 0, 0, 0x62, 0xe4, 4, 0}) == response_ok,
+        "response with a parameter");
+  bool thrown = false;
+  try {
+    response_code(6, byte_buffer{3, 0, 1, 0x20, 5, 0, 0, 0});
+  } catch (protocol_error const&) {
+    thrown = true;
+  }
+  check(thrown, "response to another message");
 }
 
 }  // namespace

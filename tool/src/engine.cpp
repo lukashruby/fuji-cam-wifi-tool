@@ -404,7 +404,11 @@ void engine::refresh_settings() {
 }
 
 void engine::require(bool success, char const* what) {
-  if (!success) throw command_error(std::format("The camera refused to {}", what));
+  if (success) return;
+  if (camera_.last_result() == response_busy)
+    throw command_error(std::format("The camera is too busy to {}", what));
+  throw command_error(
+      std::format("The camera refused to {} (0x{:04x})", what, camera_.last_result()));
 }
 
 double engine::value_of(adjustment what) const {
@@ -441,7 +445,7 @@ void engine::take_picture() {
   auto const exposure = std::chrono::milliseconds(
       static_cast<std::int64_t>(value_of(adjustment::shutter_speed) / 1000));
   auto preview = camera_.shutter(exposure);
-  if (!preview) throw command_error("The camera did not take a picture, maybe it could not focus");
+  require(preview.has_value(), "take a picture, maybe it cannot focus");
 
   bool save = false;
   {

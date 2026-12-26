@@ -27,7 +27,7 @@ def u32(value):
 
 
 class FakeCamera:
-    """The behaviour in the gallery is a guess based on libfuji."""
+    """Newer pictures have lower numbers, as on the X-T100."""
 
     def __init__(self, jpeg=JPEG, refuse_first=True):
         self.jpeg = jpeg
@@ -42,6 +42,8 @@ class FakeCamera:
         self.pictures = [bytes([n]) * (1_500_000 + n) for n in range(3)]
         self.exposures = []  # compensation of every picture taken
         self.focus_fails = False
+        self.busy_until = 0.0  # after changing a setting
+        self.busy_answers = 0
         self.silent = False  # do not answer any more
         self.connection = None
         for port, handler in (
@@ -100,10 +102,11 @@ class FakeCamera:
 
     def object_info(self, number):
         info = bytearray(OBJECT_INFO)
-        struct.pack_into("<I", info, 16, len(self.pictures[number - 1]))
-        name = f"DSCF{number:04}.JPG".encode("utf-16-le")
+        struct.pack_into("<I", info, 16, len(self.pictures[-number]))
+        age = len(self.pictures) + 1 - number
+        name = f"DSCF{age:04}.JPG".encode("utf-16-le")
         info[61 : 61 + len(name)] = name
-        day = f"{number:02}".encode("utf-16-le")
+        day = f"{age:02}".encode("utf-16-le")
         info[88 + 12 : 88 + 16] = day  # the day of 20160102T...
         return bytes(info[8:])
 
@@ -130,7 +133,9 @@ class FakeCamera:
                 data, result = self.answer(kind, number, payload, code)
                 if data is not None:
                     self.send(connection, struct.pack("<HHI", 2, kind, number) + data)
-                self.send(connection, struct.pack("<HHI", 3, result, number))
+                # the size of a download is confirmed
+                extra = u32(len(data)) if kind == 0x101B and data is not None else b""
+                self.send(connection, struct.pack("<HHI", 3, result, number) + extra)
                 if kind == 0x100E and result == 0x2001:
                     self.send(self.events, b"event 1")
                     self.send(self.events, b"event 2")
@@ -144,7 +149,12 @@ class FakeCamera:
             return None, refused
         if kind in (0x1008, 0x101B) and self.mode != GALLERY:
             return None, refused
+        if kind in (0x100E, 0x902C, 0x902D, 0x902E) and time.monotonic() < self.busy_until:
+            self.busy_answers += 1
+            return None, 0x2019
         if kind == 0x1016:
+            if code < 0xDF00:
+                self.busy_until = time.monotonic() + 0.4
             value = int.from_bytes(payload, "little")
             if code == 0xDF01:
                 if value == GALLERY and self.remote is not None:
@@ -184,10 +194,13 @@ class FakeCamera:
         elif kind == 0x9022:
             return self.jpeg, ok
         elif kind == 0x1008:
-            return self.object_info(struct.unpack("<I", payload)[0]), ok
+            picture = struct.unpack("<I", payload)[0]
+            if picture == len(self.pictures) - 1:  # seen with a picture from another camera
+                return None, 0x2013
+            return self.object_info(picture), ok
         elif kind == 0x101B:
             picture, offset, size = struct.unpack("<III", payload)
-            return self.pictures[picture - 1][offset : offset + size], ok
+            return self.pictures[-picture][offset : offset + size], ok
         return None, ok
 
 
