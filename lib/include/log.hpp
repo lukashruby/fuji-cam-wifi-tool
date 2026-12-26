@@ -1,43 +1,34 @@
-#ifndef FUJI_CAM_WIFI_TOOL_LOG_HPP
-#define FUJI_CAM_WIFI_TOOL_LOG_HPP
+#pragma once
 
-#include <stdio.h>
+#include <cstdint>
+#include <cstdio>
+#include <format>
 #include <string>
+#include <string_view>
+#include <utility>
 
-#include "platform.hpp"
+#include "bytes.hpp"
 
 namespace fcwt {
 
-const uint8_t LOG_ERROR = 1;
-const uint8_t LOG_WARN = 2;
-const uint8_t LOG_INFO = 3;
-const uint8_t LOG_DEBUG = 4;
-const uint8_t LOG_DEBUG2 = 5;
+enum class log_level : std::uint8_t { error = 1, warn, info, debug, debug2 };
 
-const uint8_t LOG_STDOUT = 1;
-const uint8_t LOG_FILE = 2;
+void set_log_level(log_level level);
+bool log_enabled(log_level level);
+void log_line(log_level level, std::string_view text);
 
-struct log_settings {
-    uint8_t level = LOG_DEBUG;
-    uint8_t output = LOG_STDOUT;
-};
-extern log_settings log_conf;
+template <typename... Args>
+void log(log_level level, std::format_string<Args...> format, Args&&... args) {
+  if (log_enabled(level)) log_line(level, std::format(format, std::forward<Args>(args)...));
+}
 
-void log(uint8_t level, std::string msg);
+// Plain formatted output. std::print would do, but GCC 13 does not ship it.
+template <typename... Args>
+void print_out(std::format_string<Args...> format, Args&&... args) {
+  std::fputs(std::format(format, std::forward<Args>(args)...).c_str(), stdout);
+}
 
-enum append_newline { skip_newline, newline };
-
-std::string hex_format(void const* data, size_t const sizeBytes);
-
-void print_ascii(void const* data, size_t const sizeBytes,
-                 append_newline anl = newline);
-void print_uint32(void const* data, size_t const sizeBytes,
-                  append_newline anl = newline);
-void fatal_error(char const* msg);
-
-FCWT_FORMAT_PRINTF_FUNCTION std::string string_format(
-	FCWT_FORMAT_STRING(char const* format), ...);
+std::string hex_format(byte_view data);
+std::string ascii_format(byte_view data);
 
 }  // namespace fcwt
-
-#endif

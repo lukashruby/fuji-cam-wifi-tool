@@ -3,34 +3,29 @@ Trying to reverse-engineer the wifi remote control protocol used by Fuji X serie
 
 ## Build instructions
 
-### Mac OS X, Linux, Windows
+Needs CMake 3.25 and a C++23 compiler (GCC 13, a recent Clang or Xcode).
+
 ```
-mkdir fuji-tool
-cd fuji-tool
-git clone https://github.com/hkr/fuji-cam-wifi-tool
-git -C fuji-cam-wifi-tool submodule update --init --recursive
-mkdir build
-cd build
-cmake ../fuji-cam-wifi-tool
-cmake --build .
+git clone --recurse-submodules https://github.com/lukashruby/fuji-cam-wifi-tool
+cd fuji-cam-wifi-tool
+cmake -B build
+cmake --build build
 ```
 
-To build with OpenCV:
+To build with OpenCV, which adds the `stream_cv` command:
 ```
-cmake ../fuji-cam-wifi-tool -DWITH_OPENCV=yes
-cmake --build .
+cmake -B build -DWITH_OPENCV=yes
+cmake --build build
 ```
 
 ## Run the tool
 
 The tool fuji_cam_wifi_tool is an interactive shell (based on [linenoise](https://github.com/arangodb/linenoise-ng)) that can be used to send commands to the camera.
-At this time it is very limited and mostly undocumented.
-Supported commands are `connect`, `shutter`, `stream`, `info`, `set_iso`, `aperture`, `white_balance`, `shutter_speed`.
-I suggest to look at the code.
+Press tab to complete commands; a command with wrong arguments prints its usage.
+Use `-l 0` to `-l 5` to set the log level, the default 5 logs all traffic.
 
-Mac OS X:
 ```
-./tool/fuji_cam_wifi_tool
+./build/tool/fuji_cam_wifi_tool
 ```
 Steps to connect the tool to the camera:
 - Press the "Wireless Communication" button on the X-T10
@@ -40,6 +35,16 @@ Steps to connect the tool to the camera:
 - On success the tool should print a lot of debug data and the current camera settings
 - Try taking a picture by sending "shutter"
 
+The camera is expected at 192.168.0.1, set `FCWT_CAMERA_IP` to use another address, e.g. of a machine that forwards ports 55740-55742 to the camera.
+
+## Live view
+
+`live` serves the live view on http://127.0.0.1:8899/ (no OpenCV needed, not available on Windows). To watch it in VLC open
+
+    http://127.0.0.1:8899/stream
+
+`stream` stores every frame in the directory `out` instead. `stream_cv` opens a window; this does not work on macOS, where windows have to be created on the main thread.
+
 ## Using live preview as a linux webcam
 
     modprobe v4l2loopback
@@ -48,7 +53,7 @@ See what device this created eg /dev/video2
 
 Then running the command (having built with opencv):
 
-    ./tool/fuji_cam_wifi_tool
+    ./build/tool/fuji_cam_wifi_tool
     fcwt> connect
     fcwt> stream_cv /dev/video2
 

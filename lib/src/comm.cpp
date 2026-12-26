@@ -1,290 +1,241 @@
 #include "comm.hpp"
 
-#include <stdint.h>
-#include <errno.h>
 #include <algorithm>
-#include <vector>
-#include <cstring>
 #include <cstdlib>
-#include <assert.h>
+#include <cstring>
+#include <format>
+#include <system_error>
+#include <utility>
 
-#if FCWT_USE_BSD_SOCKETS
-#include <arpa/inet.h>
-#include <sys/types.h>
-#include <sys/socket.h>
-#include <sys/select.h>
-#include <sys/time.h>
-#include <sys/types.h>
-#include <unistd.h>
-#include <fcntl.h>
-#elif FCWT_USE_WINSOCK
+#ifdef _WIN32
 #define NOMINMAX
 #include <winsock2.h>
-#include <Ws2tcpip.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 #include "log.hpp"
 
 namespace fcwt {
 
-// FCWT_CAMERA_IP overrides the address (port forwarding, testing)
-static const char* camera_address() {
-  const char* const env = std::getenv("FCWT_CAMERA_IP");
-  return env && env[0] ? env : "192.168.0.1";
-}
-const char* const server_ipv4_addr = camera_address();
-
 namespace {
-#if FCWT_USE_WINSOCK
-	void print_socket_api_error()
-	{
-		int  err = WSAGetLastError();
-		char* s = NULL;
-		FormatMessage(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-			NULL, err,
-			MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-			(LPTSTR)&s, 0, NULL);
-		printf("%s\n", s);
-		LocalFree(s);
-	}
 
-	WSADATA* api_init()
-	{
-		struct wsa_data_holder
-		{
-			wsa_data_holder()
-				: valid(false)
-				, data()
-			{
-				int ver = MAKEWORD(2, 2);
-				valid = WSAStartup(ver, &data) == 0;
-				if (!valid)
-					print_socket_api_error();
-			}
-			~wsa_data_holder()
-			{
-				if (!valid)
-					return;
+constexpr int connect_timeout_ms = 5000;
+constexpr std::size_t max_message_size = 64 * 1024 * 1024;
+constexpr std::size_t max_logged_bytes = 256;
 
-				if (WSACleanup() != 0)
-					print_socket_api_error();
-			};
-			WSADATA data;
-			bool valid;
-		};
-		static wsa_data_holder wsa;
-		return wsa.valid ? &wsa.data : nullptr;
-	}
+#ifdef _WIN32
+
+int last_error() { return WSAGetLastError(); }
+constexpr int interrupted = WSAEINTR;
+constexpr int shutdown_both = SD_BOTH;
+
+void init_socket_api() {
+  struct winsock {
+    winsock() {
+      WSADATA data;
+      if (int const error = WSAStartup(MAKEWORD(2, 2), &data); error != 0)
+        throw connection_error(std::format("WSAStartup failed ({})", error));
+    }
+    ~winsock() { WSACleanup(); }
+  };
+  static winsock const instance;
+}
+
+void close_native(native_socket fd) { closesocket(fd); }
+
+void set_nonblocking(native_socket fd, bool enabled) {
+  u_long arg = enabled ? 1 : 0;
+  ioctlsocket(fd, FIONBIO, &arg);
+}
+
+int poll_native(pollfd* fds, int timeout) { return WSAPoll(fds, 1, timeout); }
+
 #else
-	void print_socket_api_error() {} // TODO
-	void api_init() {}
+
+int last_error() { return errno; }
+constexpr int interrupted = EINTR;
+constexpr int shutdown_both = SHUT_RDWR;
+
+void init_socket_api() {}
+
+void close_native(native_socket fd) { ::close(fd); }
+
+void set_nonblocking(native_socket fd, bool enabled) {
+  int const flags = fcntl(fd, F_GETFL);
+  fcntl(fd, F_SETFL, enabled ? flags | O_NONBLOCK : flags & ~O_NONBLOCK);
+}
+
+int poll_native(pollfd* fds, int timeout) { return ::poll(fds, 1, timeout); }
+
 #endif
-} // namespace
 
-static void close_socket(native_socket sockfd)
-{
-	if (sockfd)
-	{
-#if FCWT_USE_WINSOCK
-		closesocket(sockfd);
-#elif FCWT_USE_BSD_SOCKETS
-		close(sockfd);
+#ifdef MSG_NOSIGNAL
+constexpr int send_flags = MSG_NOSIGNAL;
+#else
+constexpr int send_flags = 0;
 #endif
-	}
+
+std::string describe(int error) {
+  return std::format("{} ({})", std::system_category().message(error), error);
 }
 
-sock::sock(native_socket fd)
-	: sockfd(fd)
-{
+void log_local_address(native_socket fd) {
+  sockaddr_in local = {};
+  socklen_t length = sizeof(local);
+  char ip[INET_ADDRSTRLEN] = {};
+  if (getsockname(fd, reinterpret_cast<sockaddr*>(&local), &length) == 0 &&
+      inet_ntop(AF_INET, &local.sin_addr, ip, sizeof(ip)))
+    log(log_level::info, "local address {}:{}", ip, ntohs(local.sin_port));
 }
 
-sock::~sock()
-{
-	close_socket(sockfd);
-}
+}  // namespace
 
-sock::sock(sock&& other)
-	: sockfd(other.sockfd)
-{
-	other.sockfd = 0;
-}
+tcp_socket::tcp_socket(tcp_socket&& other) noexcept
+    : fd_(std::exchange(other.fd_, invalid_socket)), raw_log_(other.raw_log_) {}
 
-sock::operator native_socket() const
-{
-	return sockfd;
-}
-
-sock& sock::operator=(sock&& other) {
-  sock tmp(std::move(other));
-  swap(tmp);
+tcp_socket& tcp_socket::operator=(tcp_socket&& other) noexcept {
+  if (this != &other) {
+    close();
+    fd_ = std::exchange(other.fd_, invalid_socket);
+    raw_log_ = other.raw_log_;
+  }
   return *this;
 }
 
-void sock::swap(sock& other) {
-	using std::swap;
-	swap(sockfd, other.sockfd);
+void tcp_socket::close() noexcept {
+  if (is_open()) close_native(std::exchange(fd_, invalid_socket));
 }
 
-static void set_nonblocking_io(native_socket sockfd, bool nonblocking)
-{
-#if FCWT_USE_BSD_SOCKETS
-	fcntl(sockfd, F_SETFL, nonblocking ? O_NONBLOCK : 0);  // for timeout
-#elif FCWT_USE_WINSOCK
-	u_long arg = nonblocking ? 1 : 0;
-	ioctlsocket(sockfd, FIONBIO, &arg);
-#endif
+void tcp_socket::shutdown() noexcept {
+  if (is_open()) ::shutdown(fd_, shutdown_both);
 }
 
-thread_local bool raw_log_enabled = true;
-
-// raw wire dump, long payloads (images) are truncated
-static void log_raw(char const* dir, native_socket fd, void const* data, size_t size) {
-  if (!raw_log_enabled || log_conf.level < LOG_DEBUG2) return;
-  size_t const shown = std::min<size_t>(size, 256);
-  auto const* const bytes = static_cast<unsigned char const*>(data);
-  std::string ascii;
-  for (size_t i = 0; i < shown; ++i)
-    ascii += bytes[i] >= ' ' && bytes[i] <= '~' ? static_cast<char>(bytes[i]) : '.';
-  log(LOG_DEBUG2, string_format("%s fd=%lld %zu bytes%s ", dir, (long long)fd, size,
-                                shown < size ? " (first 256)" : "")
-                      .append(hex_format(data, shown)).append(" |").append(ascii).append("|"));
+void tcp_socket::log_raw(char const* direction, byte_view data) const {
+  if (!raw_log_ || !log_enabled(log_level::debug2)) return;
+  auto const shown = data.first(std::min(data.size(), max_logged_bytes));
+  log(log_level::debug2, "{} fd={} {} bytes{} {} |{}|", direction, fd_, data.size(),
+      shown.size() < data.size() ? std::format(" (first {})", max_logged_bytes) : "",
+      hex_format(shown), ascii_format(shown));
 }
 
-#if FCWT_USE_BSD_SOCKETS
-static void log_local_address(native_socket fd) {
-  sockaddr_in local = {};
-  socklen_t len = sizeof(local);
-  char ip[INET_ADDRSTRLEN] = {};
-  if (getsockname(fd, reinterpret_cast<sockaddr*>(&local), &len) == 0 &&
-      inet_ntop(AF_INET, &local.sin_addr, ip, sizeof(ip)))
-    log(LOG_INFO, string_format("local address %s:%d", ip, ntohs(local.sin_port)));
-}
-#endif
-
-sock connect_to_camera(int port) {
-  // TODO: proper error handling
-
-  api_init();
-
-  const native_socket sockfd = socket(AF_INET, SOCK_STREAM, 0);
-  if (sockfd < 0) fatal_error("Failed to create socket\n");
-
-  set_nonblocking_io(sockfd, true);  // for timeout
-
-  sockaddr_in sa = {};
-  sa.sin_family = AF_INET;
-  sa.sin_port = htons(port);
-#if FCWT_USE_BSD_SOCKETS
-  inet_pton(AF_INET, server_ipv4_addr, &sa.sin_addr);
-#elif FCWT_USE_WINSOCK
-  InetPton(AF_INET, server_ipv4_addr, &sa.sin_addr);
+void tcp_socket::send_all(byte_view data) {
+  if (!is_open()) throw connection_error("not connected");
+  log_raw("TX", data);
+  while (!data.empty()) {
+    auto const sent = ::send(fd_, reinterpret_cast<char const*>(data.data()),
+#ifdef _WIN32
+                             static_cast<int>(data.size()),
 #else
-#error need inet_pton
+                             data.size(),
 #endif
-  log(LOG_INFO, string_format("connecting to %s:%d", server_ipv4_addr, port));
-  if (connect(sockfd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0)
-    log(LOG_DEBUG2, string_format("connect(): %s", strerror(errno)));
-
-  // timeout handling
-  fd_set fdset;
-  FD_ZERO(&fdset);
-  FD_SET(sockfd, &fdset);
-  struct timeval tv = {};
-  tv.tv_sec = 5;
-  tv.tv_usec = 0;
-
-  if (select(static_cast<int>(sockfd + 1), NULL, &fdset, NULL, &tv) == 1) {
-    int so_error = 0;
-    socklen_t len = sizeof so_error;
-    getsockopt(sockfd, SOL_SOCKET, SO_ERROR, (char*)&so_error, &len);
-
-    if (so_error == 0) {
-      log(LOG_INFO, string_format("Connection esatablished %s:%d (%lld)",
-                                  server_ipv4_addr, port, (long long) sockfd));
-      set_nonblocking_io(sockfd, false);
-#if FCWT_USE_BSD_SOCKETS
-      log_local_address(sockfd);
-#endif
-      return sockfd;
+                             send_flags);
+    if (sent < 0) {
+      int const error = last_error();
+      if (error == interrupted) continue;
+      throw connection_error("failed to send data: " + describe(error));
     }
-    log(LOG_ERROR, string_format("connect error %d: %s", so_error, strerror(so_error)));
-  } else {
-    log(LOG_ERROR, "connect timed out after 5 s");
-  }
-
-  log(LOG_ERROR, "Failed to connect");
-  close_socket(sockfd);
-  
-  return 0;
-}
-
-static uint32_t to_fuji_size_prefix(uint32_t sizeBytes) {
-  // TODO, 0x endianess
-  return sizeBytes;
-}
-
-static uint32_t from_fuji_size_prefix(uint32_t sizeBytes) {
-  // TODO, 0x endianess
-  return sizeBytes;
-}
-
-void send_data(native_socket sockfd, void const* data, size_t sizeBytes) {
-  log_raw("TX", sockfd, data, sizeBytes);
-  bool retry = false;
-  do {
-#if FCWT_USE_BSD_SOCKETS
-	ssize_t const result = write(sockfd, data, sizeBytes);
-#elif FCWT_USE_WINSOCK
-	int const result = send(sockfd, static_cast<char const*>(data), static_cast<int>(sizeBytes), 0);
-#endif
-    if (result < 0) {
-      if (errno == EINTR)
-        retry = true;
-      else
-        fatal_error("Failed to send data from socket\n");
-    }
-  } while (retry);
-}
-
-void receive_data(native_socket sockfd, void* data, size_t sizeBytes) {
-  if (raw_log_enabled) log(LOG_DEBUG2, string_format("RX fd=%lld waiting for %zu bytes", (long long)sockfd, sizeBytes));
-  while (sizeBytes > 0) {
-#if FCWT_USE_BSD_SOCKETS
-    ssize_t const result = read(sockfd, data, sizeBytes);
-#elif FCWT_USE_WINSOCK
-	int const result = recv(sockfd, static_cast<char*>(data), static_cast<int>(sizeBytes), 0);
-#endif
-    if (result < 0) {
-      if (errno != EINTR) fatal_error("Failed to read data from socket\n");
-    } else if (result == 0) {
-      fatal_error("Camera closed the connection\n");
-    } else {
-      log_raw("RX", sockfd, data, result);
-      sizeBytes -= result;
-      data = static_cast<char*>(data) + result;
-    }
+    data = data.subspan(static_cast<std::size_t>(sent));
   }
 }
 
-void fuji_send(native_socket sockfd, void const* data, size_t sizeBytes) {
-  std::vector<uint8_t> msg(sizeof(uint32_t) + sizeBytes);
-  *((uint32_t *)msg.data()) = to_fuji_size_prefix(msg.size());
-  std::memcpy(msg.data() + 4, data, sizeBytes);
-  send_data(sockfd, msg.data(), msg.size());
+void tcp_socket::receive_all(std::span<std::uint8_t> data) {
+  if (!is_open()) throw connection_error("not connected");
+  if (raw_log_) log(log_level::debug2, "RX fd={} waiting for {} bytes", fd_, data.size());
+  while (!data.empty()) {
+    auto const received = ::recv(fd_, reinterpret_cast<char*>(data.data()),
+#ifdef _WIN32
+                                 static_cast<int>(data.size()),
+#else
+                                 data.size(),
+#endif
+                                 0);
+    if (received < 0) {
+      int const error = last_error();
+      if (error == interrupted) continue;
+      throw connection_error("failed to read data: " + describe(error));
+    }
+    if (received == 0) throw connection_error("the camera closed the connection");
+    log_raw("RX", data.first(static_cast<std::size_t>(received)));
+    data = data.subspan(static_cast<std::size_t>(received));
+  }
 }
 
-size_t fuji_receive(native_socket sockfd, void* data, size_t sizeBytes) {
-  uint32_t size = 0;
-  receive_data(sockfd, &size, sizeof(size));
-  size = from_fuji_size_prefix(size);
-  if (size < sizeof(size)) {
-    log(LOG_WARN, "fuji_receive, 0x invalid message");
-    return 0;
-  }
-  size -= sizeof(size);
-  receive_data(sockfd, data, std::min(sizeBytes, static_cast<size_t>(size)));
-  // if size == 4 and data = 0xffffffff then indicates an error or busy)
-  return size;
+void tcp_socket::send_message(byte_view payload) {
+  byte_buffer frame;
+  frame.reserve(sizeof(std::uint32_t) + payload.size());
+  append_le(frame, static_cast<std::uint32_t>(sizeof(std::uint32_t) + payload.size()));
+  frame.insert(frame.end(), payload.begin(), payload.end());
+  send_all(frame);
+}
+
+void tcp_socket::receive_message(byte_buffer& payload) {
+  std::uint8_t prefix[4] = {};
+  receive_all(prefix);
+  std::size_t const size = byte_reader(prefix).u32();
+  if (size < sizeof(prefix) || size > max_message_size)
+    throw protocol_error(std::format("invalid message size {}", size));
+  payload.resize(size - sizeof(prefix));
+  receive_all(payload);
+}
+
+byte_buffer tcp_socket::receive_message() {
+  byte_buffer payload;
+  receive_message(payload);
+  return payload;
+}
+
+std::string camera_address() {
+  char const* const address = std::getenv("FCWT_CAMERA_IP");
+  return address && *address ? address : "192.168.0.1";
+}
+
+tcp_socket connect_to_camera(std::uint16_t port) {
+  init_socket_api();
+
+  auto const address = camera_address();
+  sockaddr_in target = {};
+  target.sin_family = AF_INET;
+  target.sin_port = htons(port);
+  if (inet_pton(AF_INET, address.c_str(), &target.sin_addr) != 1)
+    throw connection_error(std::format("'{}' is not an IPv4 address", address));
+
+  native_socket const fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd == invalid_socket) throw connection_error("failed to create socket: " + describe(last_error()));
+  tcp_socket result(fd);
+
+#ifdef SO_NOSIGPIPE
+  int const on = 1;
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+#endif
+
+  log(log_level::info, "connecting to {}:{}", address, port);
+  set_nonblocking(fd, true);  // for the timeout
+  ::connect(fd, reinterpret_cast<sockaddr const*>(&target), sizeof(target));
+
+  pollfd waiting = {};
+  waiting.fd = fd;
+  waiting.events = POLLOUT;
+  if (poll_native(&waiting, connect_timeout_ms) != 1)
+    throw connection_error(std::format("connecting to {}:{} timed out", address, port));
+
+  int error = 0;
+  socklen_t length = sizeof(error);
+  getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length);
+  if (error != 0)
+    throw connection_error(std::format("connecting to {}:{} failed: {}", address, port, describe(error)));
+
+  set_nonblocking(fd, false);
+  log(log_level::info, "Connection established {}:{} ({})", address, port, fd);
+  log_local_address(fd);
+  return result;
 }
 
 }  // namespace fcwt

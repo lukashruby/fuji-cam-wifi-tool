@@ -1,0 +1,280 @@
+#include "camera.hpp"
+
+#include <fstream>
+#include <utility>
+
+#include "log.hpp"
+
+namespace fcwt {
+
+namespace {
+
+constexpr std::uint16_t init_fail_packet = 5;  // PTP/IP, a reason code follows
+
+// The first message sent to the camera, it has no regular message header.
+byte_buffer make_hello(std::string_view client_name) {
+  constexpr std::size_t name_bytes = 54;
+  constexpr std::size_t max_characters = name_bytes / 2 - 1;
+  byte_buffer hello = {0x01, 0x00, 0x00, 0x00, 0xf2, 0xe4, 0x53, 0x8f,
+                       0xad, 0xa5, 0x48, 0x5d, 0x87, 0xb2, 0x7f, 0x0b,
+                       0xd3, 0xd5, 0xde, 0xd0, 0x02, 0x78, 0xa8, 0xc0};
+  auto const size = hello.size() + name_bytes;
+  for (char const c : client_name.substr(0, max_characters))  // UTF-16LE
+    append_le(hello, static_cast<std::uint16_t>(static_cast<unsigned char>(c)));
+  hello.resize(size);
+  return hello;
+}
+
+#if 0
+uint8_t message4_1[] =
+{
+  0x01, 0x00, 0x16, 0x10,
+  0x03, 0x00, 0x00, 0x00,
+  0x01, 0xdf, 0x00, 0x00
+};
+
+uint8_t message4_2[] =
+{
+   0x02, 0x00, 0x16, 0x10,
+   0x03, 0x00, 0x00, 0x00,
+   0x05, 0x00 // 'receive mode': 0x08, 'browse mode': 0x08, 'geo mode': 0x0a
+};
+
+uint8_t message5[] =
+{
+  0x01, 0x00, 0x15, 0x10,
+  0x04, 0x00, 0x00, 0x00,
+  0x24, 0xdf, 0x00, 0x00 // 'receive mode': 0x21, 'browse mode': 0x22, 'geo mode': 0x31
+};
+
+uint8_t message6_1[] =
+{
+  0x01, 0x00, 0x16, 0x10,
+  0x05, 0x00, 0x00, 0x00,
+  0x24, 0xdf, 0x00, 0x00 // 'receive mode': 0x21, 'browse mode': 0x22, 'geo mode': 0x31
+};
+
+uint8_t message6_2[] =
+{
+  0x02, 0x00, 0x16, 0x10,
+  0x05, 0x00, 0x00, 0x00,
+  0x02, 0x00, 0x02, 0x00 // 'receive mode', 'browse mode': 0x03 0x00 0x00 0x00, 'geo mode': 0x02, 0x00, 0x00, 0x00
+};
+
+// these two probably configure something for the camera remote mode, maybe one enables the jpg stream? TODO!
+uint8_t message9[] =
+{
+  0x01, 0x00, 0x2b, 0x90,
+  0x08, 0x00, 0x00, 0x00
+};
+
+uint8_t message10[] =
+{
+  0x01, 0x00, 0x1c, 0x10,
+  0x09, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00
+};
+#endif
+
+// geo mode send position part 1
+// 10:00:00:00: 01:00:16:10: 08:00:00:00: 00:d5:00:00
+// geo mode send position part 2
+// some UTF16 string with coordinates
+// 9d:00:00:00:02:00:16:10:08:00:00:00:48:35:00:32:00:32:00:39:00:2e:00:31:00
+// :33:00:31:00:38:00:34:00:38:00:2c:00:4e:00:20:00:30:00:31:00:33:00:32:00:32
+// :00:2e:00:38:00:34:00:32:00:39:00:37:00:32:00:2c:00:45:00:20:00:30:00:30:00
+// :30:00:30:00:30:00:2e:00:30:00:30:00:2c:00:4d:00:20:00:30:00:30:00:30:00:2e
+// :00:30:00:2c:00:4b:00:20:00:32:00:30:00:31:00:36:00:3a:00:30:00:31:00:3a:00
+// :30:00:33:00:20:00:31:00:35:00:3a:00:34:00:31:00:3a:00:34:00:30:00:2e:00:31:00:33:00:30:00:00:00
+
+// receive mode
+// first response of "status" message:
+//    1a:00:00:00: 02:00:15:10: 2b:00:00:00: 02:00:00:df: 08:00:00:00:
+//    20:d2:01:00: 00:00
+// after that request image info
+//    10:00:00:00: 01:00:08:10: 2c:00:00:00: 01:00:00:00
+// -> 9a:00:00:00: 02:00:08:10: 2c:00:00:00: 01:00:00:10: 01:38:00:00:
+// 68:81:08:00:
+// 01:b9:42:29:00:00:40:01:00:00:f0:00:00:00:f0:06:00:00:a0:04:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:0d:44:00:53:00:43:00:46:00:30:00:35:00:39:00:31:00:2e:00:4a:00:50:00:47:00:00:00:10:32:00:30:00:31:00:36:00:30:00:31:00:30:00:32:00:54:00:31:00:35:00:30:00:31:00:33:00:36:00:00:00:00:0e:4f:00:72:00:69:00:65:00:6e:00:74:00:61:00:74:00:69:00:6f:00:6e:00:3a:00:31:00:00:00
+// get actual image in full size
+//    18:00:00:00: 01:00:1b:10: 30:00:00:00: 01:00:00:00: 00:00:00:00:
+//    68:81:08:00 // last one is image id?
+// -> image data
+// -> 10:00:00:00: 03:00:01:20: 30:00:00:00: 68:81:08:00 // image complete
+
+// browse mode
+//    10:00:00:00: 01:00:08:10: 0c:00:00:00: 09:00:00:00 // last int is image
+//    omdex?
+// -> 9a:00:00:00: 02:00:08:10: 0c:00:00:00: 01:00:00:10: 01:38:00:00:
+// 00:90:01:00:
+// 01:b9:82:2b:00:00:40:01:00:00:f0:00:00:00:80:0d:00:00:00:09:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:0d:44:00:53:00:43:00:46:00:30:00:35:00:38:00:33:00:2e:00:4a:00:50:00:47:00:00:00:10:32:00:30:00:31:00:36:00:30:00:31:00:30:00:32:00:54:00:31:00:33:00:35:00:30:00:34:00:38:00:00:00:00:0e:4f:00:72:00:69:00:65:00:6e:00:74:00:61:00:74:00:69:00:6f:00:6e:00:3a:00:31:00:00:00
+// get thumbnail
+//    10:00:00:00: 01:00:0a:10: 0e:00:00:00: 09:00:00:00
+// -> success
+// get non-thumbnail, not sure what first msg is about
+//    10:00:00:00: 01:00:16:10: 8e:00:00:00: 26:d2:00:00
+//    0e:00:00:00: 02:00:16:10: 8e:00:00:00: 01:00
+// -> success
+// request image info
+//    10:00:00:00: 01:00:08:10: 8f:00:00:00: 11:00:00:00 // last int is image
+//    index?
+// -> 9a:00:00:00: 02:00:08:10: 8f:00:00:00: 01:00:00:10: 01:38:00:00:
+// 79:da:09:00:
+// 01:b9:82:33:00:00:40:01:00:00:f0:00:00:00:f0:06:00:00:a0:04:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:0d:44:00:53:00:43:00:46:00:30:00:35:00:37:00:35:00:2e:00:4a:00:50:00:47:00:00:00:10:32:00:30:00:31:00:36:00:30:00:31:00:30:00:32:00:54:00:31:00:33:00:32:00:36:00:32:00:30:00:00:00:00:0e:4f:00:72:00:69:00:65:00:6e:00:74:00:61:00:74:00:69:00:6f:00:6e:00:3a:00:31:00:00:00
+// request image
+//    18:00:00:00: 01:00:1b:10: 91:00:00:00: 11:00:00:00: 00:00:00:00:
+//    79:da:09:00 // last int is image id?
+// -> 10:00:00:00: 03:00:01:20: 91:00:00:00: 79:da:09:00 // image complete
+
+constexpr message_type message_for(adjustment what) {
+  switch (what) {
+    case adjustment::aperture: return message_type::aperture;
+    case adjustment::shutter_speed: return message_type::shutter_speed;
+    case adjustment::exposure_compensation: return message_type::exposure_correction;
+  }
+  std::unreachable();
+}
+
+}  // namespace
+
+void camera::send(message const& msg) {
+  auto const bytes = msg.serialize();
+  log(log_level::debug, "send: {}({}) {}", to_string(msg.type), std::to_underlying(msg.type),
+      hex_format(bytes));
+  control_.send_message(bytes);
+}
+
+bool camera::command(message const& msg) {
+  send(msg);
+  return is_success_response(msg.id, control_.receive_message());
+}
+
+bool camera::command(message const& first, message const& second) {
+  send(first);
+  return command(second);
+}
+
+// The camera answers with a data packet followed by a response.
+std::optional<byte_buffer> camera::query(message const& msg) {
+  send(msg);
+  auto data = control_.receive_message();
+  if (is_response(data)) {
+    log(log_level::warn, "{} refused: {}", to_string(msg.type), hex_format(data));
+    return std::nullopt;
+  }
+  if (!is_success_response(msg.id, control_.receive_message())) return std::nullopt;
+  return data;
+}
+
+std::optional<std::vector<capability>> camera::connect(std::string_view client_name) {
+  reset();
+  control_ = connect_to_camera(control_server_port);
+
+  log(log_level::info, "send hello");
+  control_.send_message(make_hello(client_name));
+  auto const reply = control_.receive_message();
+  log(log_level::info, "hello response: {} bytes {}", reply.size(), hex_format(reply));
+  if (reply.size() < 4 || byte_reader(reply).u32() == init_fail_packet) {
+    log(log_level::error, "Camera refused the registration, check its screen and retry");
+    reset();
+    return std::nullopt;
+  }
+
+  command(make_message(message_type::start, {0x01, 0x00, 0x00, 0x00}));
+
+  auto const mode = make_message(message_type::two_part, {0x01, 0xdf, 0x00, 0x00});
+  command(mode, make_followup(mode, {0x05, 0x00}));
+
+  // 'receive mode': 0x21, 'browse mode': 0x22, 'geo mode': 0x31, 'remote mode': 0x24
+  query(make_message(message_type::single_part, {0x24, 0xdf, 0x00, 0x00}));
+
+  // 'receive mode', 'browse mode': 0x03 0x00 0x00 0x00, 'geo mode': 0x02 0x00 0x00 0x00
+  auto const version = make_message(message_type::two_part, {0x24, 0xdf, 0x00, 0x00});
+  command(version, make_followup(version, {0xff, 0x00, 0x02, 0x00}));
+
+  auto const capabilities = query(make_message(message_type::camera_capabilities));
+
+  command(make_message(message_type::camera_remote, byte_buffer(8)));
+
+  return capabilities ? parse_capabilities(*capabilities) : std::vector<capability>{};
+}
+
+void camera::connect_events() { events_ = connect_to_camera(async_response_server_port); }
+
+void camera::disconnect() {
+  if (!is_connected()) return;
+  log(log_level::info, "disconnecting");
+  command(make_message(message_type::stop));
+  control_.send_message(le_bytes(0xffffffff));
+  reset();
+}
+
+void camera::reset() noexcept {
+  control_.close();
+  events_.close();
+}
+
+std::optional<current_properties> camera::current_settings() {
+  auto const reply = query(make_message(message_type::single_part, {0x12, 0xd2, 0x00, 0x00}));
+  if (!reply) return std::nullopt;
+  log(log_level::debug2, "Status: {} bytes {}", reply->size(), hex_format(*reply));
+  return parse_settings(*reply);
+}
+
+bool camera::set(property code, std::uint32_t value) {
+  auto const first = make_message(message_type::two_part, le_bytes(std::to_underlying(code)));
+  return command(first, make_followup(first, le_bytes(value)));
+}
+
+bool camera::step(adjustment what, direction where) {
+  return command(make_message(message_for(what), le_bytes(where == direction::increment ? 1 : 0)));
+}
+
+bool camera::set_focus_point(auto_focus_point point) {
+  return command(make_message(message_type::focus_point, {point.y, point.x, 0x02, 0x03}));
+}
+
+bool camera::unlock_focus() { return command(make_message(message_type::focus_unlock)); }
+
+bool camera::shutter(std::filesystem::path const& thumbnail) {
+  log(log_level::info, "shutter");
+  if (!command(make_message(message_type::shutter, byte_buffer(8)))) return false;
+
+  if (events_.is_open()) {
+    events_.receive_message();
+    events_.receive_message();
+  }
+
+  auto const image = query(make_message(message_type::camera_last_image));
+  if (!image) return false;
+
+  constexpr std::size_t header = 8;
+  log(log_level::info, "received {} bytes (thumbnail)", image->size());
+  if (image->size() > header) {
+    auto const jpeg = byte_view(*image).subspan(header);
+    std::ofstream file(thumbnail, std::ios::binary);
+    file.write(reinterpret_cast<char const*>(jpeg.data()), static_cast<std::streamsize>(jpeg.size()));
+    if (file.flush())
+      log(log_level::info, "written to {}", thumbnail.string());
+    else
+      log(log_level::error, "failed to write {}", thumbnail.string());
+  }
+
+  if (events_.is_open()) events_.receive_message();
+  return true;
+}
+
+std::optional<std::uint32_t> camera::start_record() {
+  log(log_level::info, "start_record");
+  auto const request = make_message(message_type::start_record, byte_buffer(8));
+  if (!command(request)) return std::nullopt;
+  return request.id;
+}
+
+bool camera::stop_record(std::uint32_t record_id) {
+  log(log_level::info, "stop_record");
+  return command(make_message(message_type::stop_record, le_bytes(record_id)));
+}
+
+}  // namespace fcwt

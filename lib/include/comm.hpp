@@ -1,68 +1,64 @@
-#ifndef FUJI_CAM_WIFI_TOOL_COMM_HPP
-#define FUJI_CAM_WIFI_TOOL_COMM_HPP
+#pragma once
 
-#include <stdint.h>
-#include <stddef.h>
-#include <string.h>
-#include <memory>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+#include "bytes.hpp"
 
 namespace fcwt {
 
-const int control_server_port = 55740;
-const int async_response_server_port = 55741;
-const int jpg_stream_server_port = 55742;
+inline constexpr std::uint16_t control_server_port = 55740;
+inline constexpr std::uint16_t async_response_server_port = 55741;
+inline constexpr std::uint16_t jpg_stream_server_port = 55742;
 
 #ifdef _WIN32
-#define FCWT_USE_WINSOCK 1
-#elif defined(__unix__) || defined(__MACH__) || defined(__linux__)
-#define FCWT_USE_BSD_SOCKETS 1
-#endif
-
-#if FCWT_USE_BSD_SOCKETS
-	typedef int native_socket;
-#elif FCWT_USE_WINSOCK
-	typedef uintptr_t native_socket;
+using native_socket = std::uintptr_t;
 #else
-#	error unsupported platform
+using native_socket = int;
 #endif
+inline constexpr native_socket invalid_socket = static_cast<native_socket>(-1);
 
-class sock {
-  native_socket sockfd;
-
- public:
-  sock(native_socket fd = 0);
-  ~sock();
-  sock(sock const&) = delete;
-  sock& operator=(sock const&) = delete;
-  sock(sock&& other);
-  sock& operator=(sock&& other);
-  void swap(sock& other);
-  operator native_socket() const;
+// The connection could not be established or was lost.
+struct connection_error : std::runtime_error {
+  using std::runtime_error::runtime_error;
 };
 
-// per-thread switch for the raw TX/RX dump
-extern thread_local bool raw_log_enabled;
+// Owning TCP socket that speaks the camera's length prefixed framing.
+class tcp_socket {
+ public:
+  tcp_socket() = default;
+  explicit tcp_socket(native_socket fd) : fd_(fd) {}
+  ~tcp_socket() { close(); }
+  tcp_socket(tcp_socket&& other) noexcept;
+  tcp_socket& operator=(tcp_socket&& other) noexcept;
 
-sock connect_to_camera(int port);
+  bool is_open() const { return fd_ != invalid_socket; }
+  void close() noexcept;
+  // Wakes up a receive that is blocked in another thread.
+  void shutdown() noexcept;
+  // Turn the raw TX/RX dump off, e.g. for video.
+  void set_raw_log(bool enabled) { raw_log_ = enabled; }
 
-void send_data(native_socket sockfd, void const* data, size_t sizeBytes);
-void receive_data(native_socket sockfd, void* data, size_t sizeBytes);
-void fuji_send(native_socket sockfd, void const* data, size_t sizeBytes);
+  // All of these throw connection_error when the connection is gone.
+  void send_message(byte_view payload);
+  byte_buffer receive_message();
+  void receive_message(byte_buffer& payload);  // reuses the buffer
 
-// returns the total payload bytes, if this is more than sizeBytes the caller
-// needs to use receive_data to get the additional data
-size_t fuji_receive(native_socket sockfd, void* data, size_t sizeBytes);
+ private:
+  void send_all(byte_view data);
+  void receive_all(std::span<std::uint8_t> data);
+  void log_raw(char const* direction, byte_view data) const;
 
-template <size_t N>
-void fuji_send(native_socket sockfd, uint8_t const(&data)[N]) {
-  fuji_send(sockfd, data, N);
-}
+  native_socket fd_ = invalid_socket;
+  bool raw_log_ = true;
+};
 
-template <size_t N>
-size_t fuji_receive(native_socket sockfd, uint8_t(&data)[N]) {
-  return fuji_receive(sockfd, data, N);
-}
+// 192.168.0.1 unless overridden by FCWT_CAMERA_IP (port forwarding, testing)
+std::string camera_address();
+
+// Throws connection_error on failure.
+tcp_socket connect_to_camera(std::uint16_t port);
 
 }  // namespace fcwt
-
-#endif

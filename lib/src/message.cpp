@@ -1,73 +1,84 @@
 #include "message.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cassert>
+#include <utility>
+
+#include "log.hpp"
 
 namespace fcwt {
 
-#define MESSAGE_TYPE_TO_STRING_CASE(x) \
-  case message_type::x:                \
-    return #x
+namespace {
 
-char const* to_string(message_type type) {
+constexpr std::uint16_t response_index = 3;
+constexpr std::uint16_t response_ok = 0x2001;
+
+std::uint32_t generate_message_id() {
+  static std::atomic<std::uint32_t> counter;
+  return ++counter;
+}
+
+}  // namespace
+
+std::string_view to_string(message_type type) {
   switch (type) {
-    MESSAGE_TYPE_TO_STRING_CASE(hello);
-    MESSAGE_TYPE_TO_STRING_CASE(start);
-    MESSAGE_TYPE_TO_STRING_CASE(stop);
-    MESSAGE_TYPE_TO_STRING_CASE(image_info_by_index);
-    MESSAGE_TYPE_TO_STRING_CASE(thumbnail_by_index);
-    MESSAGE_TYPE_TO_STRING_CASE(shutter);
-    MESSAGE_TYPE_TO_STRING_CASE(single_part);
-    MESSAGE_TYPE_TO_STRING_CASE(two_part);
-    MESSAGE_TYPE_TO_STRING_CASE(full_image);
-    MESSAGE_TYPE_TO_STRING_CASE(focus_point);
-    MESSAGE_TYPE_TO_STRING_CASE(shutter_speed);
-    MESSAGE_TYPE_TO_STRING_CASE(aperture);
-    MESSAGE_TYPE_TO_STRING_CASE(exposure_correction);
-    MESSAGE_TYPE_TO_STRING_CASE(camera_remote);
-    MESSAGE_TYPE_TO_STRING_CASE(camera_last_image);
-    MESSAGE_TYPE_TO_STRING_CASE(camera_capabilities);
-    default:
-      return "";
+    case message_type::start: return "start";
+    case message_type::stop: return "stop";
+    case message_type::image_info_by_index: return "image_info_by_index";
+    case message_type::thumbnail_by_index: return "thumbnail_by_index";
+    case message_type::shutter: return "shutter";
+    case message_type::single_part: return "single_part";
+    case message_type::two_part: return "two_part";
+    case message_type::full_image: return "full_image";
+    case message_type::camera_remote: return "camera_remote";
+    case message_type::start_record: return "start_record";
+    case message_type::stop_record: return "stop_record";
+    case message_type::camera_last_image: return "camera_last_image";
+    case message_type::focus_point: return "focus_point";
+    case message_type::focus_unlock: return "focus_unlock";
+    case message_type::camera_capabilities: return "camera_capabilities";
+    case message_type::shutter_speed: return "shutter_speed";
+    case message_type::aperture: return "aperture";
+    case message_type::exposure_correction: return "exposure_correction";
   }
+  return "unknown";
 }
 
-bool fuji_message(native_socket const sockfd, uint32_t const id, void const* message,
-                  size_t size) {
-  fuji_send(sockfd, message, size);
-
-  uint8_t buffer[8];
-  size_t receivedBytes = fuji_receive_log(sockfd, buffer);
-
-  if (!is_success_response(id, buffer, receivedBytes)) {
-    log(LOG_DEBUG, string_format("received %zd bytes ", receivedBytes).append(hex_format(buffer, receivedBytes)));
-    return false;
-  }
-
-  return true;
+byte_buffer message::serialize() const {
+  byte_buffer out;
+  out.reserve(8 + payload.size());
+  append_le(out, index);
+  append_le(out, std::to_underlying(type));
+  append_le(out, id);
+  out.insert(out.end(), payload.begin(), payload.end());
+  return out;
 }
 
-bool is_success_response(uint32_t const id, void const* buffer,
-                         size_t const size) {
-  if (size != 8) return false;
-
-  struct response_success {
-    uint8_t const type[4] = {0x03, 0x00, 0x01, 0x20};
-    uint32_t id;
-  };
-
-  response_success success = {};
-  success.id = id;
-  bool const result = memcmp(&success, buffer, 8) == 0;
-  if (!result) {
-    log(LOG_WARN, std::string("expected: ").append(hex_format(&success, 8)));
-    log(LOG_WARN, std::string("actual: ").append(hex_format(buffer, 8)));
-  }
-  return result;
+message make_message(message_type type, byte_buffer payload) {
+  return {.type = type, .id = generate_message_id(), .payload = std::move(payload)};
 }
 
-uint32_t generate_message_id() {
-  static std::atomic<uint32_t> id_counter;
-  return ++id_counter;
+message make_followup(message const& first, byte_buffer payload) {
+  assert(first.type == message_type::two_part);
+  return {.index = static_cast<std::uint16_t>(first.index + 1),
+          .type = first.type,
+          .id = first.id,
+          .payload = std::move(payload)};
+}
+
+bool is_response(byte_view packet) {
+  return packet.size() >= 2 && byte_reader(packet).u16() == response_index;
+}
+
+bool is_success_response(std::uint32_t id, byte_view packet) {
+  byte_buffer expected;
+  append_le(expected, response_index);
+  append_le(expected, response_ok);
+  append_le(expected, id);
+  if (std::ranges::equal(expected, packet)) return true;
+  log(log_level::warn, "expected {}, received {}", hex_format(expected), hex_format(packet));
+  return false;
 }
 
 }  // namespace fcwt

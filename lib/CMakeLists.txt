@@ -1,10 +1,19 @@
-cmake_minimum_required(VERSION 2.8.11)
+add_library(fuji_cam_wifi
+  src/camera.cpp
+  src/capabilities.cpp
+  src/comm.cpp
+  src/log.cpp
+  src/message.cpp
+  src/settings.cpp
+)
+target_include_directories(fuji_cam_wifi PUBLIC include)
+target_compile_features(fuji_cam_wifi PUBLIC cxx_std_23)
+if(NOT MSVC)
+  target_compile_options(fuji_cam_wifi PRIVATE -Wall -Wextra)
+endif()
 
-project(fuji_cam_wifi)
-file(GLOB_RECURSE fuji_cam_wifi_lib_sources ${CMAKE_CURRENT_SOURCE_DIR} src/*.cpp)
-file(GLOB_RECURSE fuji_cam_wifi_lib_private_headers ${CMAKE_CURRENT_SOURCE_DIR} src/*.hpp)
-file(GLOB_RECURSE fuji_cam_wifi_lib_public_headers ${CMAKE_CURRENT_SOURCE_DIR} include/*.hpp)
-
-add_library(fuji_cam_wifi ${fuji_cam_wifi_lib_sources} ${fuji_cam_wifi_lib_private_headers} ${fuji_cam_wifi_lib_public_headers})
-target_include_directories(fuji_cam_wifi PUBLIC include PRIVATE src)
-set_property(TARGET fuji_cam_wifi PROPERTY CXX_STANDARD 11)
+find_package(Threads REQUIRED)
+target_link_libraries(fuji_cam_wifi PUBLIC Threads::Threads)
+if(WIN32)
+  target_link_libraries(fuji_cam_wifi PUBLIC ws2_32)
+endif()

@@ -1,674 +1,444 @@
-#include <stdio.h>
-
-#include <string.h>
-#include <stdlib.h>
-#include <errno.h>
-#include <stdint.h>
-
-#include "log.hpp"
-#include "comm.hpp"
-#include "commands.hpp"
-#include "live.hpp"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <format>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #include "linenoise.h"
 
-#include <thread>
-#include <chrono>
-#include <vector>
-#include <string>
-#include <atomic>
-#include <algorithm>
-#include <mutex>
-
+#include "camera.hpp"
+#include "live.hpp"
+#include "log.hpp"
+#include "session.hpp"
 #ifdef WITH_OPENCV
-#include <opencv2/opencv.hpp>
-#include <sys/ioctl.h>
-#include <linux/videodev2.h>
-#include <fcntl.h>
-#include <unistd.h>
-
-using namespace cv;
+#include "stream_cv.hpp"
 #endif
 
 namespace fcwt {
 
-sock sockfd;
+namespace {
 
-log_settings log_conf;
+// Decimal, hexadecimal (0x) or octal (0) integer
+std::optional<long> parse_int(std::string const& text) {
+  char* end = nullptr;
+  errno = 0;
+  long const value = std::strtol(text.c_str(), &end, 0);
+  if (text.empty() || *end != '\0' || errno != 0) return std::nullopt;
+  return value;
+}
 
-current_properties settings;
-std::timed_mutex g_comm_lock;
+std::optional<std::uint32_t> parse_uint(std::string const& text) {
+  auto const value = parse_int(text);
+  if (!value || *value < 0 || std::cmp_greater(*value, std::numeric_limits<std::uint32_t>::max()))
+    return std::nullopt;
+  return static_cast<std::uint32_t>(*value);
+}
 
-// On X-T100 at least the auto-focus points are specified with these ranges.
-// Not sure how we get the ranges from the camera..
-//
-// The area around misses a selection of each of those points
-//
-// Needs to be in AF-S mode not manual
-#define POINTS_X 0xd
-#define POINTS_Y 0x7
+std::optional<double> parse_double(std::string const& text) {
+  char* end = nullptr;
+  double const value = std::strtod(text.c_str(), &end);
+  if (text.empty() || *end != '\0' || !std::isfinite(value)) return std::nullopt;
+  return value;
+}
 
-auto_focus_point requested_focus_point = 0;
-bool set_focus(int x, int y) {
-    if( x < 1 || x > POINTS_X || y < 1 || y > POINTS_Y )
-        return false;
+// "2", "0.5" or "1/125"
+std::optional<double> parse_fraction(std::string const& text) {
+  auto const slash = text.find('/');
+  if (slash == std::string::npos) return parse_double(text);
+  auto const numerator = parse_double(text.substr(0, slash));
+  auto const denominator = parse_double(text.substr(slash + 1));
+  if (!numerator || !denominator || *denominator == 0) return std::nullopt;
+  return *numerator / *denominator;
+}
 
-    // TODO: Refuse if not in AF-S or recording?
+std::vector<std::string> split(std::string_view line) {
+  constexpr std::string_view whitespace = " \t\r\n\v\f";
+  std::vector<std::string> words;
+  while (true) {
+    auto const begin = line.find_first_not_of(whitespace);
+    if (begin == std::string_view::npos) return words;
+    line.remove_prefix(begin);
+    auto const end = std::min(line.find_first_of(whitespace), line.size());
+    words.emplace_back(line.substr(0, end));
+    line.remove_prefix(end);
+  }
+}
 
-    requested_focus_point.x = x;
-    requested_focus_point.y = y;
+// A stream that runs in its own thread, at most once at a time.
+class background_stream {
+ public:
+  explicit background_stream(char const* name) : name_(name) {}
 
-    log(LOG_DEBUG, string_format("Set focus point %d x %d", x, y));
-
-    if (update_setting(sockfd, requested_focus_point)) {
-        // TODO: Decode if it got focused or not successfully (red/green bracket)
-        if (current_settings(sockfd, settings))
-          print(settings);
-    } else {
-        log(LOG_ERROR, string_format("Failed to adjust focus point"));
-        return false;
+  void start(std::function<void(std::stop_token)> body) {
+    if (running_) {
+      log(log_level::info, "{} is already running", name_);
+      return;
     }
+    running_ = true;
+    thread_ = std::jthread([this, body = std::move(body)](std::stop_token stop) {
+      try {
+        body(stop);
+      } catch (std::exception const& error) {
+        log(log_level::error, "{} stopped: {}", name_, error.what());
+      }
+      running_ = false;
+    });
+  }
+
+  void stop() { thread_ = {}; }  // requests a stop and joins
+
+ private:
+  char const* name_;
+  std::atomic<bool> running_ = false;
+  std::jthread thread_;  // last, so that it is joined first
+};
+
+class shell {
+ public:
+  using arguments = std::span<std::string const>;
+
+  void run(std::string_view line);
+  void quit();
+
+  struct command {
+    std::string_view name;
+    std::string_view usage;
+    bool needs_connection;
+    bool (shell::*handler)(arguments);  // false: wrong arguments
+  };
+  static std::span<command const> commands();
+
+ private:
+  bool connect(arguments);
+  bool info(arguments);
+  bool shutter(arguments);
+  bool stream(arguments);
+  bool live(arguments);
+  bool set_iso(arguments args);
+  bool set_aperture(arguments args);
+  bool set_shutter_speed(arguments args);
+  bool set_exposure_compensation(arguments args);
+  template <adjustment What>
+  bool step(arguments args);
+  template <property Code>
+  bool set_known(arguments args);
+  bool focus_point(arguments args);
+  bool unlock_focus(arguments);
+  bool start_record(arguments);
+  bool stop_record(arguments);
+#ifdef WITH_OPENCV
+  bool stream_cv(arguments args);
+#endif
+
+  void report(bool success, std::string_view action);
+  // Steps until read() reaches target, stops moving or passes it. up is the
+  // direction that makes the value bigger.
+  void step_until(adjustment what, direction up, double target, std::function<double()> const& read);
+
+  session state_;
+  std::optional<std::uint32_t> record_id_;
+  background_stream save_stream_{"stream"};
+  background_stream live_stream_{"live"};
+#ifdef WITH_OPENCV
+  background_stream cv_stream_{"stream_cv"};
+#endif
+};
+
+std::span<shell::command const> shell::commands() {
+  static constexpr auto table = std::to_array<command>({
+      {"connect", "", false, &shell::connect},
+      {"info", "", true, &shell::info},
+      {"current_settings", "", true, &shell::info},
+      {"shutter", "", true, &shell::shutter},
+      {"stream", "", true, &shell::stream},
+      {"live", "", true, &shell::live},
+#ifdef WITH_OPENCV
+      {"stream_cv", "[v4l2 device]", true, &shell::stream_cv},
+#endif
+      {"set_iso", "<iso>", true, &shell::set_iso},
+      // this doesnt seem to work on x-t100
+      {"set_aperture", "<f-number>", true, &shell::set_aperture},
+      {"aperture", "<1|-1>", true, &shell::step<adjustment::aperture>},
+      {"set_shutter_speed", "<seconds, e.g. 2 or 1/125>", true, &shell::set_shutter_speed},
+      {"shutter_speed", "<1|-1>", true, &shell::step<adjustment::shutter_speed>},
+      {"set_exposure_compensation", "<ev>", true, &shell::set_exposure_compensation},
+      {"exposure_compensation", "<1|-1>", true, &shell::step<adjustment::exposure_compensation>},
+      {"white_balance", "<value>", true, &shell::set_known<property::white_balance>},
+      {"film_simulation", "<value>", true, &shell::set_known<property::film_simulation>},
+      {"flash", "<value>", true, &shell::set_known<property::flash>},
+      {"timer", "<value>", true, &shell::set_known<property::self_timer>},
+      {"focus_point", "<x> <y>", true, &shell::focus_point},
+      {"unlock_focus", "", true, &shell::unlock_focus},
+      {"start_record", "", true, &shell::start_record},
+      {"stop_record", "", true, &shell::stop_record},
+  });
+  return table;
+}
+
+void shell::run(std::string_view line) {
+  auto const words = split(line);
+  if (words.empty()) return;
+
+  auto const it = std::ranges::find(commands(), std::string_view(words[0]), &command::name);
+  if (it == commands().end()) {
+    log(log_level::error, "Unrecognized command: {}", line);
+    return;
+  }
+
+  std::scoped_lock const lock(state_.mutex);
+  if (it->needs_connection && !state_.cam.is_connected()) {
+    log(log_level::error, "Not connected, use connect first");
+    return;
+  }
+  try {
+    if (!(this->*it->handler)(arguments(words).subspan(1)))
+      log(log_level::error, "Usage: {} {}", it->name, it->usage);
+  } catch (std::runtime_error const& error) {  // connection_error, protocol_error
+    log(log_level::error, "{} failed: {}", it->name, error.what());
+    log(log_level::error, "Disconnected, use connect to try again");
+    state_.cam.reset();
+    record_id_.reset();
+  }
+}
+
+void shell::quit() {
+  save_stream_.stop();
+  live_stream_.stop();
+#ifdef WITH_OPENCV
+  cv_stream_.stop();
+#endif
+  std::scoped_lock const lock(state_.mutex);
+  try {
+    state_.cam.disconnect();
+  } catch (std::runtime_error const& error) {
+    log(log_level::warn, "disconnect failed: {}", error.what());
+  }
+}
+
+void shell::report(bool success, std::string_view action) {
+  if (success)
+    state_.refresh_and_print();
+  else
+    log(log_level::error, "Failed to {}", action);
+}
+
+void shell::step_until(adjustment what, direction up, double target,
+                       std::function<double()> const& read) {
+  if (!state_.refresh()) return;
+  double current = read();
+  if (current == target) return;
+
+  auto const down = up == direction::increment ? direction::decrement : direction::increment;
+  bool const upwards = target > current;
+  while (state_.cam.step(what, upwards ? up : down) && state_.refresh()) {
+    double const previous = std::exchange(current, read());
+    if (current == previous || current == target || (target > current) != upwards) break;
+  }
+  print(state_.settings);
+}
+
+bool shell::connect(arguments) {
+  if (state_.cam.is_connected()) {
+    log(log_level::info, "already connected");
     return true;
-}
-
-#ifdef WITH_OPENCV
-#define WIN_NAME "Display Window"
-
-static void onMouse( int event, int x, int y, int, void* )
-{
-    if( event != EVENT_LBUTTONDOWN )
-        return;
-
-    Rect win_size = getWindowImageRect(WIN_NAME);
-    float x_perc = (float)x / win_size.width;
-    float y_perc = (float)y / win_size.height;
-
-    // We are running on display thread
-    if(g_comm_lock.try_lock_for(std::chrono::milliseconds(10))) {
-        set_focus(x_perc * (2+POINTS_X), y_perc * (2+POINTS_Y));
-        g_comm_lock.unlock();
-    } else {
-        log(LOG_ERROR, string_format("Failed to get control mutex"));
-    }
-}
-
-//#define CV_TEST
-
-int setup_v4l2(std::string v4l2lo_dev, Mat image) {
-    int v4l2lo = open(v4l2lo_dev.c_str(), O_WRONLY);
-    if(v4l2lo < 0) {
-        log(LOG_ERROR, string_format("Error opening v4l2l device: %s", strerror(errno)));
-        return v4l2lo;
-    }
-
-    struct v4l2_format v;
-    int t;
-    v.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-    t = ioctl(v4l2lo, VIDIOC_G_FMT, &v);
-    if( t < 0 ) {
-        log(LOG_ERROR, string_format("ioctl error with setting up v4l2l device: %d", t));
-        close(v4l2lo);
-        return -1;
-    }
-
-    v.fmt.pix.width = image.cols;
-    v.fmt.pix.height = image.rows;
-    v.fmt.pix.pixelformat = V4L2_PIX_FMT_BGR24;
-    v.fmt.pix.sizeimage = image.total() * image.elemSize();
-    t = ioctl(v4l2lo, VIDIOC_S_FMT, &v);
-    if( t < 0 ) {
-        log(LOG_ERROR, string_format("ioctl error with v4l2l device format: %d", t));
-        close(v4l2lo);
-        return -1;
-    }
-
-    return v4l2lo;
-}
-
-void draw_focus_point(Mat &displayImage, auto_focus_point focus_point, Scalar color) {
-    if( focus_point.x > 0 && focus_point.y > 0 ) {
-        Rect win_size = getWindowImageRect(WIN_NAME);
-
-        Rect focus;
-        focus.x = (float)focus_point.x / (2+POINTS_X) * win_size.width;
-        focus.y = (float)focus_point.y / (2+POINTS_Y) * win_size.height;
-        focus.width = win_size.width / (2+POINTS_X);
-        focus.height = win_size.height / (2+POINTS_Y);
-
-        rectangle(displayImage, focus, color);
-    }
-}
-
-void image_stream_cv_main(std::atomic<bool>& flag, std::string v4l2lo_dev = "") {
-  log(LOG_INFO, "image_stream_cv_main");
-#ifndef CV_TEST
-  sock const sockfd3 = connect_to_camera(jpg_stream_server_port);
-
-  std::vector<uint8_t> buffer(1024 * 1024);
-
-  if (sockfd3 <= 0) return;
-#endif
-
-  int v4l2lo = 0;
-
-  namedWindow( WIN_NAME, WINDOW_AUTOSIZE );// Create a window for display.
-  setMouseCallback(WIN_NAME, onMouse);
-  while (flag) {
-    if( getWindowProperty(WIN_NAME, WND_PROP_AUTOSIZE) == -1 )
-        break;
-
-#ifdef CV_TEST
-    Mat decodedImage = Mat::zeros( 480, 640, CV_8UC3 );
-#else
-    size_t receivedBytes =
-        fuji_receive(sockfd3, buffer.data(), buffer.size());
-
-
-    int const header = 14;  // not sure what's in the first 14 bytes
-    Mat rawData = Mat( 1, receivedBytes, CV_8UC1, &buffer[header]);
-    Mat decodedImage  =  imdecode( rawData , cv::IMREAD_COLOR );
-#endif
-
-    if ( decodedImage.data == NULL )
-    {
-        log(LOG_WARN, "couldn't decode image");
-    }
-    Mat displayImage = decodedImage.clone();
-
-    if( settings.values[property_focus_lock] == FOCUS_LOCK_ON ) {
-        draw_focus_point(displayImage, requested_focus_point, Scalar(128, 128, 128));
-        draw_focus_point(displayImage, settings.values[property_focus_point], Scalar(255, 255, 255));
-    }
-
-    imshow( WIN_NAME, displayImage );
-
-    // Maybe copy to v4l2lo device
-    if( v4l2lo_dev.length() > 0 && v4l2lo == 0 )
-        v4l2lo = setup_v4l2(v4l2lo_dev, decodedImage);
-
-    if(v4l2lo > 0) {
-        size_t written = write(v4l2lo, decodedImage.data, decodedImage.total() * decodedImage.elemSize());
-        if( written < 0 ) {
-            log(LOG_ERROR, string_format("error writing data to v4l2l: %ld", written));
-            close(v4l2lo);
-            v4l2lo = -1;
-        }
-    }
-
-    waitKey(1);
   }
+  record_id_.reset();
+  auto const capabilities = state_.cam.connect("HackedClient");
+  if (!capabilities) return true;  // the reason has been logged
 
-  destroyAllWindows();
-}
-#endif
-
-void image_stream_main(std::atomic<bool>& flag) {
-  log(LOG_INFO, "image_stream_main");
-  sock const sockfd3 = connect_to_camera(jpg_stream_server_port);
-
-  std::vector<uint8_t> buffer(1024 * 1024);
-
-  if (sockfd3 <= 0) return;
-
-  unsigned int image = 0;
-  while (flag) {
-    size_t receivedBytes =
-        fuji_receive(sockfd3, buffer.data(), buffer.size());
-    log(LOG_DEBUG, string_format("image_stream_main received %zd bytes", receivedBytes));
-
-    char filename[1024];
-    snprintf(filename, sizeof(filename), "out/img_%d.jpg", image++);
-    FILE* file = fopen(filename, "wb");
-    if (file) {
-      // First 14 bytes like:
-      // uint32_t 0
-      // uint32_t frame_no (increments one each time a frame is sent)
-      // rest are 0s
-      int const header = 14;  // not sure what's in the first 14 bytes
-      fwrite(&buffer[header], receivedBytes, 1, file);
-      fclose(file);
-    } else {
-      log(LOG_WARN, string_format("image_stream_main Failed to create file %s", filename));
-    }
+  log(log_level::info, "Received camera capabilities");
+  print(*capabilities);
+  state_.refresh_and_print();
+  try {
+    state_.cam.connect_events();
+  } catch (connection_error const& error) {
+    log(log_level::warn, "no event channel: {}", error.what());
   }
-}
-
-char const* commandStrings[] = {"connect", "shutter", "stream",
-                                "info", "set_iso", "set_aperture", "aperture",
-                                "shutter_speed", "set_shutter_speed",
-                                "white_balance", "current_settings",
-                                "film_simulation", "timer", "flash",
-                                "exposure_compensation", "set_exposure_compensation",
-                                "focus_point", "unlock_focus",
-                                "start_record", "stop_record", "live",
-#ifdef WITH_OPENCV
-                                "stream_cv",
-#endif
-};
-
-enum class command {
-  connect,
-  shutter,
-  stream,
-  info,
-  set_iso,
-  set_aperture,
-  aperture,
-  shutter_speed,
-  set_shutter_speed,
-  white_balance,
-  current_settings,
-  film_simulation,
-  timer,
-  flash,
-  exposure_compensation,
-  set_exposure_compensation,
-  focus_point,
-  unlock_focus,
-  start_record,
-  stop_record,
-  live,
-#ifdef WITH_OPENCV
-  stream_cv,
-#endif
-  unknown,
-  count = unknown
-};
-
-static void completion(char const* buf, linenoiseCompletions* lc) {
-  for (int i = 0; i < static_cast<int>(command::count); ++i) {
-    char const* const cmd = commandStrings[i];
-    if (strstr(cmd, buf) == cmd) linenoiseAddCompletion(lc, cmd);
-  }
-}
-
-bool getline(std::string& line) {
-  char* const str = linenoise("fcwt> ");
-  if (!str) return false;
-
-  line.assign(str);
-  free(str);
   return true;
 }
 
-command parse_command(std::string const& line) {
-  for (int i = 0; i < static_cast<int>(command::count); ++i) {
-    if (line == commandStrings[i]) return static_cast<command>(i);
-  }
-
-  return command::unknown;
+bool shell::info(arguments) {
+  state_.refresh_and_print();
+  return true;
 }
 
-std::vector<std::string> split(std::string const& str,
-                               int delimiter(int) = ::isspace) {
-  std::vector<std::string> result;
-  auto const itEnd = str.end();
-  auto it = str.begin();
-  while (it != itEnd) {
-    it = std::find_if_not(it, itEnd, delimiter);
-    if (it == itEnd) break;
-
-    auto const it2 = std::find_if(it, itEnd, delimiter);
-    result.emplace_back(it, it2);
-    it = it2;
-  }
-  return result;
+bool shell::shutter(arguments) {
+  if (!state_.cam.shutter("thumb.jpg")) log(log_level::error, "Failed to take a picture");
+  return true;
 }
 
-int main(int const argc, char const* argv[]) {
-  uint8_t log_level = LOG_DEBUG2;
-  uint32_t cur_record_id = 0;
+bool shell::stream(arguments) {
+  save_stream_.start([](std::stop_token stop) { save_frames(stop, "out"); });
+  return true;
+}
 
-  if (argc > 1) {
-    std::string arg = argv[1];
-    if (arg == "-l" || arg == "--log-level")
-      log_level = std::stoi(argv[2], 0, 0);
+bool shell::live(arguments) {
+  live_stream_.start(serve_live_view);
+  return true;
+}
+
+#ifdef WITH_OPENCV
+bool shell::stream_cv(arguments args) {
+  cv_stream_.start([this, device = args.empty() ? std::string() : args[0]](std::stop_token stop) {
+    fcwt::stream_cv(stop, state_, device);
+  });
+  return true;
+}
+#endif
+
+bool shell::set_iso(arguments args) {
+  auto const iso = args.size() == 1 ? parse_uint(args[0]) : std::nullopt;
+  if (!iso) return false;
+  report(state_.cam.set(property::iso, *iso), std::format("set ISO {}", *iso));
+  return true;
+}
+
+bool shell::set_aperture(arguments args) {
+  auto const aperture = args.size() == 1 ? parse_double(args[0]) : std::nullopt;
+  if (!aperture || *aperture <= 0 || *aperture >= 64) return false;
+  step_until(adjustment::aperture, direction::increment, std::round(*aperture * 100),
+             [this] { return static_cast<double>(state_.settings.get(property::aperture)); });
+  return true;
+}
+
+bool shell::set_shutter_speed(arguments args) {
+  auto const seconds = args.size() == 1 ? parse_fraction(args[0]) : std::nullopt;
+  if (!seconds || *seconds <= 0) return false;
+  // incrementing the speed makes the exposure time shorter
+  step_until(adjustment::shutter_speed, direction::decrement, *seconds * 1'000'000, [this] {
+    return to_microseconds(shutter_speed{state_.settings.get(property::shutter_speed)});
+  });
+  return true;
+}
+
+bool shell::set_exposure_compensation(arguments args) {
+  auto const ev = args.size() == 1 ? parse_double(args[0]) : std::nullopt;
+  if (!ev) return false;
+  // the camera works in thirds: 0.7 is 667
+  double const target = std::round(std::round(*ev * 3) * 1000 / 3);
+  step_until(adjustment::exposure_compensation, direction::increment, target, [this] {
+    return static_cast<double>(
+        static_cast<std::int16_t>(state_.settings.get(property::exposure_compensation)));
+  });
+  return true;
+}
+
+template <adjustment What>
+bool shell::step(arguments args) {
+  auto const steps = args.size() == 1 ? parse_int(args[0]) : std::nullopt;
+  if (!steps || *steps == 0) return false;
+  report(state_.cam.step(What, *steps < 0 ? direction::decrement : direction::increment),
+         "adjust the setting");
+  return true;
+}
+
+template <property Code>
+bool shell::set_known(arguments args) {
+  auto const value = args.size() == 1 ? parse_uint(args[0]) : std::nullopt;
+  if (!value) return false;
+  bool const known =
+      *value <= std::numeric_limits<std::uint16_t>::max() && is_known_value(Code, *value);
+  report(known && state_.cam.set(Code, *value), std::format("set {} {}", to_string(Code), *value));
+  return true;
+}
+
+bool shell::focus_point(arguments args) {
+  if (args.size() != 2) return false;
+  auto const x = parse_int(args[0]);
+  auto const y = parse_int(args[1]);
+  if (!x || !y || !std::in_range<int>(*x) || !std::in_range<int>(*y)) return false;
+  state_.set_focus(static_cast<int>(*x), static_cast<int>(*y));
+  return true;
+}
+
+bool shell::unlock_focus(arguments) {
+  report(state_.cam.unlock_focus(), "unlock focus");
+  return true;
+}
+
+bool shell::start_record(arguments) {
+  if (record_id_) {
+    log(log_level::error, "Already recording, issue stop_record first");
+    return true;
   }
+  record_id_ = state_.cam.start_record();
+  report(record_id_.has_value(), "start recording");
+  return true;
+}
 
-  log_conf.level = log_level;
+bool shell::stop_record(arguments) {
+  if (!record_id_) {
+    log(log_level::error, "Not recording, issue start_record first");
+    return true;
+  }
+  bool const stopped = state_.cam.stop_record(*record_id_);
+  if (stopped) record_id_.reset();
+  report(stopped, "stop recording");
+  return true;
+}
 
-  /* Set the completion callback. This will be called every time the
-   * user uses the <tab> key. */
-  linenoiseSetCompletionCallback(completion);
+void complete(char const* text, linenoiseCompletions* completions) {
+  for (auto const& command : shell::commands())
+    if (command.name.starts_with(text))
+      linenoiseAddCompletion(completions, std::string(command.name).c_str());
+}
 
-  sock sockfd2;
-  std::atomic<bool> imageStreamFlag(true);
-  std::thread imageStreamThread;
-  std::thread liveThread;
-  std::atomic<bool> liveRunning(false);
-#ifdef WITH_OPENCV
-  std::thread imageStreamCVThread;
-#endif
-  std::vector<capability> caps;
+std::optional<std::string> read_line() {
+  struct deleter {
+    void operator()(char* text) const { std::free(text); }
+  };
+  std::unique_ptr<char, deleter> const line(linenoise("fcwt> "));
+  if (!line) return std::nullopt;
+  return std::string(line.get());
+}
 
-  std::string line;
-  while (getline(line)) {
-    linenoiseHistoryAdd(line.c_str());
-    auto const splitLine = split(line);
-    if (splitLine.empty()) continue;
-
-    command cmd = parse_command(splitLine[0]);
-
-    const std::lock_guard<std::timed_mutex> lock(g_comm_lock);
-    switch (cmd) {
-      case command::connect: {
-        if (sockfd <= 0) {
-          sockfd = connect_to_camera(control_server_port);
-          if (!init_control_connection(sockfd, "HackedClient", &caps)) {
-            log(LOG_ERROR, "failure\n");
-            sockfd = sock();  // allow another connect attempt
-          } else {
-            log(LOG_INFO, "Received camera capabilities");
-            print(caps);
-            if (current_settings(sockfd, settings)) {
-              log(LOG_INFO, "Received camera settings");
-              print(settings);
-            }
-            sockfd2 = connect_to_camera(async_response_server_port);
-          }
-        } else {
-          log(LOG_INFO, "already connected\n");
-        }
-      } break;
-      case command::shutter: {
-        if (!shutter(sockfd, sockfd2, "thumb.jpg")) log(LOG_ERROR, "failure\n");
-
-      } break;
-
-      case command::stream: {
-        imageStreamThread =
-            std::thread(([&]() { image_stream_main(imageStreamFlag); }));
-      } break;
-
-#ifdef WITH_OPENCV
-      case command::stream_cv: {
-        std::string v4l2lo_dev = "";
-        if( splitLine.size() > 1 )
-            v4l2lo_dev = splitLine[1];
-        imageStreamCVThread =
-            std::thread(([&]() { image_stream_cv_main(imageStreamFlag, v4l2lo_dev); }));
-      } break;
-#endif
-
-      case command::live: {
-        if (sockfd <= 0) {
-          log(LOG_ERROR, "Not connected, use connect first");
-        } else if (liveRunning) {
-          log(LOG_INFO, string_format("already running: http://127.0.0.1:%d/", live_http_port));
-        } else {
-          if (liveThread.joinable()) liveThread.join();
-          liveRunning = true;
-          liveThread = std::thread([&]() {
-            live_view_main(imageStreamFlag);
-            liveRunning = false;
-          });
-        }
-      } break;
-
-      case command::info: {
-        if (current_settings(sockfd, settings))
-          print(settings);
-      } break;
-
-      case command::set_iso: {
-        if (splitLine.size() > 1) {
-          unsigned long iso = std::stoul(splitLine[1], 0, 0);
-          log(LOG_DEBUG, string_format("%s(%lu)", splitLine[0].c_str(), iso));
-          if (update_setting(sockfd, property_iso, iso)) {
-            if (current_settings(sockfd, settings))
-              print(settings);
-          } else {
-            log(LOG_ERROR, string_format("Failed to set ISO %lu", iso));
-          }
-        }
-      } break;
-
-      // this doesnt seem to work on x-t100
-      case command::set_aperture: {
-        if (splitLine.size() > 1) {
-          uint32_t const aperture = static_cast<uint32_t>(std::stod(splitLine[1]) * 100.0);
-          if (aperture > 0 && aperture < 6400 && 
-              current_settings(sockfd, settings) && settings.values[property_aperture] > 0 &&
-              aperture != settings.values[property_aperture]) {
-            const fnumber_update_direction direction = aperture < settings.values[property_aperture] ? fnumber_decrement : fnumber_increment;
-            uint32_t last_aperture = 0;
-            do {
-              last_aperture = settings.values[property_aperture];
-              if (!update_setting(sockfd, direction))
-                break;
-            } while(current_settings(sockfd, settings) && 
-                    settings.values[property_aperture] != last_aperture && 
-                    aperture != settings.values[property_aperture] &&
-                    direction == (aperture < settings.values[property_aperture] ? fnumber_decrement : fnumber_increment));
-            print(settings);
-          } 
-        }
-      } break;
-
-      // parameter 1 / -1 to say in/out
-      case command::aperture: {
-        if (splitLine.size() > 1) {
-          int aperture_stops = std::stoi(splitLine[1], 0, 0);
-          log(LOG_DEBUG, string_format("%s(%i)", splitLine[0].c_str(), aperture_stops));
-          if (aperture_stops != 0) {
-            if (update_setting(sockfd, aperture_stops < 0 ? fnumber_decrement : fnumber_increment)) {
-              if (current_settings(sockfd, settings))
-                print(settings);
-            } else {
-              log(LOG_ERROR, string_format("Failed to adjust aperture %i", aperture_stops));
-            }
-          }
-        }
-      } break;
-
-      case command::shutter_speed: {
-        if (splitLine.size() > 1) {
-          int shutter_stops = std::stoi(splitLine[1], 0, 0);
-          log(LOG_DEBUG, string_format("%s(%i)", splitLine[0].c_str(), shutter_stops));
-          if (shutter_stops != 0) {
-            if (update_setting(sockfd, shutter_stops < 0 ? ss_decrement : ss_increment)) {
-              if (current_settings(sockfd, settings))
-                print(settings);
-            } else {
-              log(LOG_ERROR, string_format("Failed to adjust shutter speed %i", shutter_stops));
-            }
-          }
-        }
-      } break;
-
-      case command::set_shutter_speed: {
-        if (splitLine.size() > 1) {
-          double nom, denom;
-          int res = std::sscanf(splitLine[1].c_str(), "%lf/%lf", &nom, &denom);
-          if (res > 0) {
-            double new_speed = (res == 1 ? nom : nom / denom) * 1000000.0;
-            if (current_settings(sockfd, settings) && settings.values[property_shutter_speed] > 0 &&
-                new_speed != ss_to_microsec(settings.values[property_shutter_speed])) {
-              const ss_update_direction direction = new_speed < ss_to_microsec(settings.values[property_shutter_speed]) ? ss_increment : ss_decrement;
-              uint64_t last_speed = 0;
-              do {
-                last_speed = ss_to_microsec(settings.values[property_shutter_speed]);
-                if (!update_setting(sockfd, direction))
-                  break;
-              } while(current_settings(sockfd, settings) &&
-                      ss_to_microsec(settings.values[property_shutter_speed]) != last_speed &&
-                      new_speed != ss_to_microsec(settings.values[property_shutter_speed]) &&
-                      direction == (new_speed < ss_to_microsec(settings.values[property_shutter_speed]) ? ss_increment : ss_decrement));
-              print(settings);
-            }
-          }
-        }
-      } break;
-
-      case command::exposure_compensation: {
-        if (splitLine.size() > 1) {
-          int direction = std::stoi(splitLine[1], 0, 0);
-          log(LOG_DEBUG, string_format("%s(%i)", splitLine[0].c_str(), direction));
-          if (direction != 0) {
-            if (update_setting(sockfd, direction < 0 ? exp_decrement : exp_increment)) {
-              if (current_settings(sockfd, settings))
-                print(settings);
-            } else {
-              log(LOG_ERROR, string_format("Failed to adjust exposure correction %i", direction));
-            }
-          }
-        }
-      } break;
-
-      case command::set_exposure_compensation: {
-        if (splitLine.size() > 1) {
-          uint32_t const exp = static_cast<uint32_t>(std::stod(splitLine[1]) * 1000.0);
-          if (current_settings(sockfd, settings) && exp != settings.values[property_exposure_compensation]) {
-            const exp_update_direction direction = exp < settings.values[property_exposure_compensation] ? exp_decrement : exp_increment;
-            uint32_t last_exp = 0;
-            do {
-              last_exp = settings.values[property_exposure_compensation];
-              if (!update_setting(sockfd, direction))
-                break;
-            } while(current_settings(sockfd, settings) && 
-                    settings.values[property_exposure_compensation] != last_exp && 
-                    exp != settings.values[property_exposure_compensation] &&
-                    direction == (exp < settings.values[property_exposure_compensation] ? exp_decrement : exp_increment));
-            print(settings);
-          } 
-        }
-      } break;
-
-      case command::white_balance: {
-        if (splitLine.size() > 1) {
-          uint32_t const value = std::stoi(splitLine[1], 0, 0);
-          log(LOG_DEBUG, string_format("%s(%d)", splitLine[0].c_str(), value));
-          if (is_known_property_value(property_white_balance, value) && update_setting(sockfd, property_white_balance, value)) {
-            if (current_settings(sockfd, settings))
-              print(settings);
-          } else {
-            log(LOG_ERROR, string_format("Failed to set white_balance %d", value));
-          }
-        }
-      } break;
-
-      case command::film_simulation: {
-        if (splitLine.size() > 1) {
-          uint32_t const value = std::stoi(splitLine[1], 0, 0);
-          log(LOG_DEBUG, string_format("%s (%d)", splitLine[0].c_str(), value));
-
-          if (is_known_property_value(property_film_simulation, value) && update_setting(sockfd, property_film_simulation, value)) {
-            if (current_settings(sockfd, settings))
-              print(settings);
-          } else {
-            log(LOG_ERROR, string_format("Failed to set film simulation %d", value));
-          }
-        }
-      } break;
-
-      case command::flash: {
-        if (splitLine.size() > 1) {
-          uint32_t const value = std::stoi(splitLine[1], 0, 0);
-          log(LOG_DEBUG, string_format("%s (%d)", splitLine[0].c_str(), value));
-
-          if (is_known_property_value(property_flash, value) && update_setting(sockfd, property_flash, value)) {
-            if (current_settings(sockfd, settings))
-              print(settings);
-          } else {
-            log(LOG_ERROR, string_format("Failed to set flash mode  %d", value));
-          }
-        }
-      } break;
-
-      case command::timer: {
-        if (splitLine.size() > 1) {
-          uint32_t const value = std::stoi(splitLine[1], 0, 0);
-          log(LOG_DEBUG, string_format("%s (%d)", splitLine[0].c_str(), value));
-
-          if (is_known_property_value(property_self_timer, value) && update_setting(sockfd, property_self_timer, value)) {
-            if (current_settings(sockfd, settings))
-              print(settings);
-          } else {
-            log(LOG_ERROR, string_format("Failed to set timer %d", value));
-          }
-        }
-      } break;
-
-      case command::focus_point: {
-        if (splitLine.size() == 3) {
-          set_focus(std::stoi(splitLine[1], 0, 0), std::stoi(splitLine[2], 0, 0));
-        }
-      } break;
-
-      case command::unlock_focus: {
-        if (splitLine.size() == 1) {
-          if (unlock_focus(sockfd)) {
-            if (current_settings(sockfd, settings))
-              print(settings);
-          } else {
-            log(LOG_ERROR, string_format("Failed to unlock focus"));
-          }
-        }
-      } break;
-
-      case command::start_record: {
-        if( cur_record_id ) {
-            log(LOG_ERROR, string_format("Already recording, issue stop_record first"));
-            break;
-        }
-
-        cur_record_id = start_record(sockfd);
-        if (cur_record_id) {
-          if (current_settings(sockfd, settings))
-              print(settings);
-        } else {
-            log(LOG_ERROR, string_format("Failed to start recording"));
-        }
-      } break;
-
-      case command::stop_record: {
-        if( !cur_record_id ) {
-            log(LOG_ERROR, string_format("Not recording, issue start_record first"));
-            break;
-        }
-
-        if(stop_record(sockfd, cur_record_id)) {
-          cur_record_id = 0;
-          if (current_settings(sockfd, settings))
-              print(settings);
-        } else {
-            log(LOG_ERROR, string_format("Failed to stop recording"));
-        }
-      } break;
-
-      case command::current_settings: {
-        if (current_settings(sockfd, settings))
-          print(settings);
-        else
-          log(LOG_ERROR, "fail");
-      } break;
-
-      default: { log(LOG_ERROR, string_format("Unreconized command: %s", line.c_str())); }
+int run(std::span<char const* const> args) {
+  set_log_level(log_level::debug2);
+  if (args.size() > 1) {
+    std::string_view const option = args[1];
+    auto const level =
+        args.size() == 3 && (option == "-l" || option == "--log-level") ? parse_int(args[2])
+                                                                         : std::nullopt;
+    if (!level || *level < 0 || *level > std::to_underlying(log_level::debug2)) {
+      std::fputs("Usage: fuji_cam_wifi_tool [-l|--log-level 0-5]\n", stderr);
+      return 2;
     }
+    set_log_level(static_cast<log_level>(*level));
   }
 
-  if (liveThread.joinable()) {
-    imageStreamFlag = false;
-    liveThread.join();
+  linenoiseSetCompletionCallback(complete);
+
+  shell sh;
+  while (auto const line = read_line()) {
+    linenoiseHistoryAdd(line->c_str());
+    sh.run(*line);
   }
-
-  if (imageStreamThread.joinable()) {
-    imageStreamFlag = false;
-    imageStreamThread.join();
-  }
-
-#ifdef WITH_OPENCV
-  if (imageStreamCVThread.joinable()) {
-    imageStreamFlag = false;
-    imageStreamCVThread.join();
-  }
-#endif
-
-  terminate_control_connection(sockfd);
-
+  sh.quit();
   return 0;
 }
 
+}  // namespace
+
 }  // namespace fcwt
 
-int main(const int argc, char const* argv[]) { return fcwt::main(argc, argv); }
+int main(int argc, char const* argv[]) {
+  return fcwt::run(std::span(argv, static_cast<std::size_t>(argc)));
+}

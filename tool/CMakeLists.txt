@@ -1,32 +1,22 @@
-cmake_minimum_required(VERSION 2.8.11)
+# linenoise-ng asks for CMake 2.6, which CMake 4 no longer accepts
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+add_subdirectory(linenoise-ng EXCLUDE_FROM_ALL)
+unset(CMAKE_POLICY_VERSION_MINIMUM)
 
-add_subdirectory(linenoise-ng)
-
-project(fuji_cam_wifi_tool)
-file(GLOB fuji_cam_wifi_tool_sources ${CMAKE_CURRENT_SOURCE_DIR} src/*.cpp)
-file(GLOB fuji_cam_wifi_tool_headers ${CMAKE_CURRENT_SOURCE_DIR} src/*.hpp)
-
-include_directories(${PROJECT_SOURCE_DIR}/linenoise-ng/include)
-
-add_executable(fuji_cam_wifi_tool ${fuji_cam_wifi_tool_sources} ${fuji_cam_wifi_tool_headers})
-target_link_libraries(fuji_cam_wifi_tool fuji_cam_wifi linenoise)
-set_property(TARGET fuji_cam_wifi_tool PROPERTY CXX_STANDARD 11)
-
-find_package(Threads REQUIRED)
-target_link_libraries(fuji_cam_wifi_tool ${CMAKE_THREAD_LIBS_INIT})
-
-
-option(WITH_OPENCV "Build with OpenCV" OFF)
-
-if(WITH_OPENCV)
-    find_package(OpenCV)
-    target_link_libraries(fuji_cam_wifi_tool ${OpenCV_LIBS})
-
-    IF(OpenCV_FOUND)
-        ADD_DEFINITIONS(-DWITH_OPENCV)
-    ENDIF()
+add_executable(fuji_cam_wifi_tool
+  src/live.cpp
+  src/main.cpp
+  src/session.cpp
+)
+target_include_directories(fuji_cam_wifi_tool SYSTEM PRIVATE linenoise-ng/include)
+target_link_libraries(fuji_cam_wifi_tool PRIVATE fuji_cam_wifi linenoise)
+if(NOT MSVC)
+  target_compile_options(fuji_cam_wifi_tool PRIVATE -Wall -Wextra)
 endif()
 
-if(WIN32)
-  target_link_libraries(fuji_cam_wifi_tool wsock32 ws2_32)
+if(WITH_OPENCV)
+  find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs highgui)
+  target_sources(fuji_cam_wifi_tool PRIVATE src/stream_cv.cpp)
+  target_compile_definitions(fuji_cam_wifi_tool PRIVATE WITH_OPENCV)
+  target_link_libraries(fuji_cam_wifi_tool PRIVATE ${OpenCV_LIBS})
 endif()

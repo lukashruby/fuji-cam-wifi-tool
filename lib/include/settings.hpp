@@ -1,59 +1,55 @@
-#ifndef FUJI_CAM_WIFI_TOOL_SETTINGS_HPP
-#define FUJI_CAM_WIFI_TOOL_SETTINGS_HPP
+#pragma once
 
-#include <stdint.h>
-#include <string>
+#include <cstdint>
 #include <map>
+#include <string>
+#include <vector>
 
+#include "bytes.hpp"
 #include "capabilities.hpp"
 
 namespace fcwt {
 
-const uint32_t iso_flag_auto = 1 << 31;
-const uint32_t iso_flag_emulated = 1 << 30;
-const uint32_t iso_value_mask = 0x00ffffff;
-const uint32_t shutter_flag_subsecond = 1 << 31;
-const uint32_t shutter_value_mask = 0x0fffffff;
-
-std::string to_string(property_codes property, uint32_t value);
-bool is_known_property_value(property_codes property, uint32_t value);
+bool is_known_value(property code, std::uint32_t value);
+std::string to_string(property code, std::uint32_t value);
 
 struct auto_focus_point {
-  auto_focus_point(uint32_t val) : x(val>>8), y(val) {}
-  uint8_t x;
-  uint8_t y;
-};
-std::string to_string(auto_focus_point const& focus_point);
+  std::uint8_t x = 0;
+  std::uint8_t y = 0;
 
+  static constexpr auto_focus_point from_raw(std::uint32_t raw) {
+    return {.x = static_cast<std::uint8_t>(raw >> 8), .y = static_cast<std::uint8_t>(raw)};
+  }
+};
+std::string to_string(auto_focus_point point);
+
+// Raw camera values, wrapped so that they cannot be mixed up.
 struct f_number {
-  f_number(uint32_t val) : value(val) {}
-  operator uint32_t() const { return value; }
-  uint32_t value = 0;
+  std::uint32_t value = 0;
 };
 std::string to_string(f_number aperture);
 
 struct iso_level {
-  iso_level(uint32_t val) : value(val) {}
-  operator uint32_t() const { return value; }
-  uint32_t value;
+  std::uint32_t value = 0;
 };
 std::string to_string(iso_level iso);
 
 struct shutter_speed {
-  shutter_speed(uint32_t val) : value(val) {}
-  operator uint32_t() const { return value; }
-  uint32_t value;
+  std::uint32_t value = 0;
 };
 std::string to_string(shutter_speed speed);
+double to_microseconds(shutter_speed speed);
 
 struct current_properties {
-  std::vector<property_codes> camera_order;
-  std::map<property_codes, uint32_t> values;
+  std::vector<property> camera_order;
+  std::map<property, std::uint32_t> values;
+
+  std::uint32_t get(property code) const;  // 0 if the camera did not report it
 };
 
-void print(current_properties& settings);
+// Parses the camera's reply to a status request, throws protocol_error.
+current_properties parse_settings(byte_view packet);
 
-double ss_to_microsec(uint32_t raw_speed);
+void print(current_properties const& settings);
+
 }  // namespace fcwt
-
-#endif  // FUJI_CAM_WIFI_TOOL_SETTINGS_HPP
