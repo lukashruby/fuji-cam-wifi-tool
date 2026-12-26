@@ -14,7 +14,7 @@ struct session {
   current_properties settings;
   auto_focus_point requested_focus_point;
 
-  bool refresh();            // reads the current settings
+  bool refresh();  // reads the current settings
   void refresh_and_print();
   bool set_focus(int x, int y);
 };

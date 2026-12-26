@@ -1,5 +1,14 @@
 # fuji-cam-wifi-tool
-Trying to reverse-engineer the wifi remote control protocol used by Fuji X series cameras
+
+[![CI](https://github.com/lukashruby/fuji-cam-wifi-tool/actions/workflows/ci.yml/badge.svg)](https://github.com/lukashruby/fuji-cam-wifi-tool/actions/workflows/ci.yml)
+
+Remote control for Fujifilm X series cameras over Wi-Fi: change settings, take
+pictures and watch the live view in a browser or VLC. The protocol has been
+reverse-engineered.
+
+This is a fork of [hkr/fuji-cam-wifi-tool](https://github.com/hkr/fuji-cam-wifi-tool)
+with a live view that works without OpenCV, ported to C++23. Pictures are not
+downloaded in full resolution, only their previews.
 
 ## Build instructions
 
@@ -28,7 +37,7 @@ Use `-l 0` to `-l 5` to set the log level, the default 5 logs all traffic.
 ./build/tool/fuji_cam_wifi_tool
 ```
 Steps to connect the tool to the camera:
-- Press the "Wireless Communication" button on the X-T10
+- Start wireless communication on the camera (the X-T10 has a button for it)
 - Connect your computer to the camera's Wifi Access Point (in ad-hoc mode)
 - Send the `connect` command.
 - Press the `OK (Change)` button (only needed the first time, `fuji_cam_wifi_tool` connects as "HackedClient", see main.cpp)
@@ -60,6 +69,14 @@ Then running the command (having built with opencv):
 Opening up the v4l device in chrome or vlc should now show the same output, but without any focus overlays:
 
     vlc v4l2:///dev/video2
+
+## Tests
+
+    ctest --test-dir build --output-on-failure
+
+The tests parse replies recorded from an X-T100 and run the tool against a fake
+camera. They need the ports 55740-55742 and 8899 to be free. Format the code
+with clang-format, the CI checks it.
 
 ## Wireshark debugging
 

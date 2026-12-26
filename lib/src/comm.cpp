@@ -208,7 +208,8 @@ tcp_socket connect_to_camera(std::uint16_t port) {
     throw connection_error(std::format("'{}' is not an IPv4 address", address));
 
   native_socket const fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (fd == invalid_socket) throw connection_error("failed to create socket: " + describe(last_error()));
+  if (fd == invalid_socket)
+    throw connection_error("failed to create socket: " + describe(last_error()));
   tcp_socket result(fd);
 
 #ifdef SO_NOSIGPIPE
@@ -230,7 +231,8 @@ tcp_socket connect_to_camera(std::uint16_t port) {
   socklen_t length = sizeof(error);
   getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length);
   if (error != 0)
-    throw connection_error(std::format("connecting to {}:{} failed: {}", address, port, describe(error)));
+    throw connection_error(
+        std::format("connecting to {}:{} failed: {}", address, port, describe(error)));
 
   set_nonblocking(fd, false);
   log(log_level::info, "Connection established {}:{} ({})", address, port, fd);

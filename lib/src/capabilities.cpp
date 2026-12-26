@@ -182,8 +182,7 @@ void print(std::vector<capability> const& capabilities) {
           print_out("\t\t    max: {}\n", signed_value(cap.type, cap.max_value));
           print_out("\t\t    step: {}\n", signed_value(cap.type, cap.step_size));
         } else {
-          for (auto const value : cap.values)
-            print_out("\t\t{}\n", signed_value(cap.type, value));
+          for (auto const value : cap.values) print_out("\t\t{}\n", signed_value(cap.type, value));
         }
     }
   }

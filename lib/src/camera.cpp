@@ -15,9 +15,8 @@ constexpr std::uint16_t init_fail_packet = 5;  // PTP/IP, a reason code follows
 byte_buffer make_hello(std::string_view client_name) {
   constexpr std::size_t name_bytes = 54;
   constexpr std::size_t max_characters = name_bytes / 2 - 1;
-  byte_buffer hello = {0x01, 0x00, 0x00, 0x00, 0xf2, 0xe4, 0x53, 0x8f,
-                       0xad, 0xa5, 0x48, 0x5d, 0x87, 0xb2, 0x7f, 0x0b,
-                       0xd3, 0xd5, 0xde, 0xd0, 0x02, 0x78, 0xa8, 0xc0};
+  byte_buffer hello = {0x01, 0x00, 0x00, 0x00, 0xf2, 0xe4, 0x53, 0x8f, 0xad, 0xa5, 0x48, 0x5d,
+                       0x87, 0xb2, 0x7f, 0x0b, 0xd3, 0xd5, 0xde, 0xd0, 0x02, 0x78, 0xa8, 0xc0};
   auto const size = hello.size() + name_bytes;
   for (char const c : client_name.substr(0, max_characters))  // UTF-16LE
     append_le(hello, static_cast<std::uint16_t>(static_cast<unsigned char>(c)));
@@ -254,7 +253,8 @@ bool camera::shutter(std::filesystem::path const& thumbnail) {
   if (image->size() > header) {
     auto const jpeg = byte_view(*image).subspan(header);
     std::ofstream file(thumbnail, std::ios::binary);
-    file.write(reinterpret_cast<char const*>(jpeg.data()), static_cast<std::streamsize>(jpeg.size()));
+    file.write(reinterpret_cast<char const*>(jpeg.data()),
+               static_cast<std::streamsize>(jpeg.size()));
     if (file.flush())
       log(log_level::info, "written to {}", thumbnail.string());
     else

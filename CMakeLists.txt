@@ -10,3 +10,8 @@ option(WITH_OPENCV "Build with OpenCV" OFF)
 
 add_subdirectory(lib)
 add_subdirectory(tool)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_subdirectory(tests)
+endif()

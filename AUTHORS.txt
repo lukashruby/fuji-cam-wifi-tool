@@ -3,4 +3,4 @@ Mark Zealey <mark@markandruth.co.uk>
 Philip Goosen <goosenphil@gmail.com>
 Guenther R. Wenninger <acc.github@bitschubbser.org>
 hi-a <hi-a@example.com>
-
+Lukáš Hrubý <627238+lukashruby@users.noreply.github.com>

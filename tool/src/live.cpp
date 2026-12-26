@@ -69,7 +69,8 @@ void save_frames(std::stop_token stop, std::filesystem::path const& directory) {
   for_each_frame(stop, [&](byte_view jpeg) {
     auto const path = directory / std::format("img_{}.jpg", image++);
     std::ofstream file(path, std::ios::binary);
-    file.write(reinterpret_cast<char const*>(jpeg.data()), static_cast<std::streamsize>(jpeg.size()));
+    file.write(reinterpret_cast<char const*>(jpeg.data()),
+               static_cast<std::streamsize>(jpeg.size()));
     if (!file.flush()) log(log_level::warn, "failed to write {}", path.string());
   });
 }

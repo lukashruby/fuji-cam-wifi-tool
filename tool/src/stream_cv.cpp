@@ -29,7 +29,8 @@ void on_mouse(int event, int x, int y, int, void* data) {
 
   auto const window = cv::getWindowImageRect(window_name);
   if (window.width <= 0 || window.height <= 0) return;
-  auto const point_x = static_cast<int>(static_cast<float>(x) / window.width * (2 + focus_points_x));
+  auto const point_x =
+      static_cast<int>(static_cast<float>(x) / window.width * (2 + focus_points_x));
   auto const point_y =
       static_cast<int>(static_cast<float>(y) / window.height * (2 + focus_points_y));
 
@@ -52,11 +53,11 @@ void draw_focus_point(cv::Mat& image, auto_focus_point point, cv::Scalar const& 
   if (point.x == 0 || point.y == 0) return;
   auto const cell_width = static_cast<float>(image.cols) / (2 + focus_points_x);
   auto const cell_height = static_cast<float>(image.rows) / (2 + focus_points_y);
-  cv::rectangle(image,
-                cv::Rect(static_cast<int>(point.x * cell_width),
-                         static_cast<int>(point.y * cell_height), static_cast<int>(cell_width),
-                         static_cast<int>(cell_height)),
-                color);
+  cv::rectangle(
+      image,
+      cv::Rect(static_cast<int>(point.x * cell_width), static_cast<int>(point.y * cell_height),
+               static_cast<int>(cell_width), static_cast<int>(cell_height)),
+      color);
 }
 
 #ifdef __linux__
@@ -138,8 +139,7 @@ void stream_cv(std::stop_token stop, session& state, std::string const& v4l2_dev
 
     // keep the previous overlay while the shell is talking to the camera
     if (std::unique_lock const lock(state.mutex, std::try_to_lock); lock) {
-      focus_locked =
-          state.settings.get(property::focus_lock) == std::to_underlying(focus_lock::on);
+      focus_locked = state.settings.get(property::focus_lock) == std::to_underlying(focus_lock::on);
       requested = state.requested_focus_point;
       current = auto_focus_point::from_raw(state.settings.get(property::focus_point));
     }

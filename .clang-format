@@ -1,0 +1,7 @@
+BasedOnStyle: Google
+ColumnLimit: 100
+DerivePointerAlignment: false
+QualifierAlignment: Leave
+AllowShortCaseLabelsOnASingleLine: true
+IncludeBlocks: Preserve
+SortIncludes: Never

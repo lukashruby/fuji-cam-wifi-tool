@@ -151,7 +151,8 @@ class shell {
   void report(bool success, std::string_view action);
   // Steps until read() reaches target, stops moving or passes it. up is the
   // direction that makes the value bigger.
-  void step_until(adjustment what, direction up, double target, std::function<double()> const& read);
+  void step_until(adjustment what, direction up, double target,
+                  std::function<double()> const& read);
 
   session state_;
   std::optional<std::uint32_t> record_id_;
@@ -414,9 +415,9 @@ int run(std::span<char const* const> args) {
   set_log_level(log_level::debug2);
   if (args.size() > 1) {
     std::string_view const option = args[1];
-    auto const level =
-        args.size() == 3 && (option == "-l" || option == "--log-level") ? parse_int(args[2])
-                                                                         : std::nullopt;
+    auto const level = args.size() == 3 && (option == "-l" || option == "--log-level")
+                           ? parse_int(args[2])
+                           : std::nullopt;
     if (!level || *level < 0 || *level > std::to_underlying(log_level::debug2)) {
       std::fputs("Usage: fuji_cam_wifi_tool [-l|--log-level 0-5]\n", stderr);
       return 2;
