@@ -38,7 +38,7 @@ struct shutter_speed {
   std::uint32_t value = 0;
 };
 std::string to_string(shutter_speed speed);
-double to_microseconds(shutter_speed speed);
+double to_microseconds(shutter_speed speed);  // 0 if it is not known
 
 struct current_properties {
   std::vector<property> camera_order;

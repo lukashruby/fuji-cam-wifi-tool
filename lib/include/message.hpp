@@ -11,13 +11,14 @@ enum class message_type : std::uint16_t {
   start = 0x1002,  // always the second message, don't know what it does yet
   stop = 0x1003,   // used before sending terminate
 
-  image_info_by_index = 0x1008,
-  thumbnail_by_index = 0x100a,
+  image_info_by_index = 0x1008,  // PTP GetObjectInfo
+  thumbnail_by_index = 0x100a,   // PTP GetThumb
   shutter = 0x100e,
-  single_part = 0x1015,
-  two_part = 0x1016,
-  full_image = 0x101b,
-  camera_remote = 0x101c,  // last command before camera remote works
+  single_part = 0x1015,    // PTP GetDevicePropValue
+  two_part = 0x1016,       // PTP SetDevicePropValue
+  end_remote = 0x1018,     // PTP TerminateOpenCapture, needs the id of camera_remote
+  full_image = 0x101b,     // PTP GetPartialObject
+  camera_remote = 0x101c,  // PTP InitiateOpenCapture, last command before remote works
 
   start_record = 0x9020,  // start recording
   stop_record = 0x9021,   // stop recording video, needs the id of the start

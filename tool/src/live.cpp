@@ -37,8 +37,7 @@ void for_each_frame(std::stop_token stop, std::function<void(byte_view jpeg)> co
   // rest are 0s
   constexpr std::size_t header = 14;
 
-  auto camera = connect_to_camera(jpg_stream_server_port);
-  std::stop_callback const wake_up(stop, [&camera] { camera.shutdown(); });
+  auto camera = connect_to_camera(jpg_stream_server_port, [stop] { return stop.stop_requested(); });
 
   byte_buffer packet;
   bool first = true;

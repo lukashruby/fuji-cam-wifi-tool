@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "capabilities.hpp"
+#include "log.hpp"
 #include "message.hpp"
 #include "settings.hpp"
 
@@ -98,6 +99,7 @@ void test_messages() {
 }  // namespace
 
 int main() {
+  set_log_level(log_level{0});  // broken input is expected here
   test_capabilities();
   test_settings();
   test_values();

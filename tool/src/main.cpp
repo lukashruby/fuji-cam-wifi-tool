@@ -2,12 +2,14 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -282,7 +284,17 @@ bool shell::info(arguments) {
 }
 
 bool shell::shutter(arguments) {
-  if (!state_.cam.shutter("thumb.jpg")) log(log_level::error, "Failed to take a picture");
+  auto const exposure =
+      to_microseconds(shutter_speed{state_.settings.get(property::shutter_speed)});
+  auto const preview =
+      state_.cam.shutter(std::chrono::milliseconds(static_cast<long>(exposure / 1000)));
+  if (!preview) {
+    log(log_level::error, "Failed to take a picture");
+  } else if (!preview->empty()) {
+    std::ofstream file("thumb.jpg", std::ios::binary);
+    file.write(reinterpret_cast<char const*>(preview->data()), std::ssize(*preview));
+    if (!file.flush()) log(log_level::error, "Failed to write thumb.jpg");
+  }
   return true;
 }
 

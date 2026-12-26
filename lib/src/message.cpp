@@ -30,6 +30,7 @@ std::string_view to_string(message_type type) {
     case message_type::shutter: return "shutter";
     case message_type::single_part: return "single_part";
     case message_type::two_part: return "two_part";
+    case message_type::end_remote: return "end_remote";
     case message_type::full_image: return "full_image";
     case message_type::camera_remote: return "camera_remote";
     case message_type::start_record: return "start_record";

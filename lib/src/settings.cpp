@@ -240,6 +240,7 @@ std::string to_string(f_number aperture) {
 }
 
 double to_microseconds(shutter_speed speed) {
+  if (speed.value == 0xffffffff || (speed.value & shutter_value_mask) == 0) return 0;
   if (speed.value & shutter_flag_subsecond)
     return 1000.0 * (1000000.0 / (speed.value & shutter_value_mask));
   return 1000.0 * speed.value;
