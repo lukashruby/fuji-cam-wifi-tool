@@ -10,6 +10,7 @@
 #include "capabilities.hpp"
 #include "log.hpp"
 #include "message.hpp"
+#include "photo.hpp"
 #include "settings.hpp"
 
 namespace {
@@ -71,6 +72,23 @@ void test_settings() {
   check(thrown, "truncated settings are rejected");
 }
 
+void test_photo_info() {
+  auto const packet = load("object-info.hex");
+  auto const info = parse_photo_info(packet);
+  check(info.name == "DSCF0575.JPG", "file name");
+  check(info.captured == "20160102T132620", "capture date");
+  check(info.format == 0x3801, "file format");
+  check(info.size == 645753, "file size");
+  check(info.width == 1776 && info.height == 1184, "picture size");
+
+  for (std::size_t size = 0; size < packet.size(); ++size) {
+    try {
+      parse_photo_info(byte_view(packet).first(size));
+    } catch (protocol_error const&) {
+    }
+  }
+}
+
 void test_values() {
   check(to_string(shutter_speed{0x80000000u | 125000}) == "1/125.0s", "short exposure");
   check(to_string(shutter_speed{30000}) == "30.0s", "long exposure");
@@ -102,6 +120,7 @@ int main() {
   set_log_level(log_level{0});  // broken input is expected here
   test_capabilities();
   test_settings();
+  test_photo_info();
   test_values();
   test_messages();
   if (failures == 0) std::cout << "all tests passed\n";

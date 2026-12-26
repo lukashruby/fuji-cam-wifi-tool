@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -9,6 +10,7 @@
 #include "capabilities.hpp"
 #include "comm.hpp"
 #include "message.hpp"
+#include "photo.hpp"
 #include "settings.hpp"
 
 namespace fcwt {
@@ -48,6 +50,17 @@ class camera {
   // Returns an id that has to be passed to stop_record.
   std::optional<std::uint32_t> start_record();
   bool stop_record(std::uint32_t record_id);
+
+  // Stops remote control to give access to the pictures on the card and returns
+  // their number. Pictures are numbered from 1. Other commands are only allowed
+  // again after leave_gallery. The sequence is the one used by libfuji.
+  std::uint32_t enter_gallery();
+  void leave_gallery();
+  std::optional<photo_info> info(std::uint32_t number);
+  // Passes the file to sink in chunks, sink returns false to cancel.
+  // Returns true if the whole file has been received.
+  bool download(std::uint32_t number, std::uint32_t size,
+                std::function<bool(byte_view chunk)> const& sink);
 
  private:
   void start_remote();

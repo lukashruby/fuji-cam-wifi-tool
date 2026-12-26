@@ -135,11 +135,18 @@ constexpr auto preview_timeout = 15s;
 
 // Properties and values that select what the connection is used for, the names
 // are from libfuji (https://github.com/petabyt/libfuji, MIT).
+constexpr std::uint16_t object_count = 0xd222;
+constexpr std::uint16_t correct_file_size = 0xd227;  // report real instead of 100 kB sizes
+constexpr std::uint16_t camera_state = 0xdf00;
 constexpr std::uint16_t client_state = 0xdf01;
 constexpr std::uint16_t remote_version = 0xdf24;
+constexpr std::uint16_t remote_gallery_version = 0xdf25;
 
+constexpr std::uint16_t camera_state_remote = 6;
 constexpr std::uint16_t client_state_remote = 5;
+constexpr std::uint16_t client_state_gallery = 11;
 constexpr std::uint32_t supported_remote_version = 0x000200ff;
+constexpr std::uint32_t supported_gallery_version = 5;
 
 constexpr std::uint16_t event_preview_available = 0xc001;
 
@@ -335,6 +342,70 @@ std::optional<std::uint32_t> camera::start_record() {
 bool camera::stop_record(std::uint32_t record_id) {
   log(log_level::info, "stop_record");
   return command(make_message(message_type::stop_record, le_bytes(record_id)));
+}
+
+std::uint32_t camera::enter_gallery() {
+  log(log_level::info, "switching to the gallery");
+  current_settings();
+  if (!command(make_message(message_type::end_remote, le_bytes(remote_id_))))
+    log(log_level::warn, "the camera did not end remote control");
+  set_raw(camera_state, le_bytes16(camera_state_remote));
+  current_settings();
+  auto settings = current_settings();
+  if (!set_raw(client_state, le_bytes16(client_state_gallery)))
+    throw connection_error("the camera did not switch to the gallery");
+  if (auto const update = current_settings()) settings = update;
+  get(remote_gallery_version);
+  set_raw(remote_gallery_version, le_bytes(supported_gallery_version));
+  if (auto const update = current_settings(); update && update->get(property{object_count}) != 0)
+    settings = update;
+
+  auto count = settings ? settings->get(property{object_count}) : 0;
+  if (count == 0) count = get(object_count).value_or(0);
+  set_raw(correct_file_size, le_bytes16(1));
+  log(log_level::info, "{} pictures on the card", count);
+  return count;
+}
+
+void camera::leave_gallery() {
+  log(log_level::info, "switching back to remote control");
+  set_raw(correct_file_size, le_bytes16(0));
+  set_raw(camera_state, le_bytes16(camera_state_remote));
+  current_settings();
+  if (!set_raw(client_state, le_bytes16(client_state_remote)))
+    throw connection_error("the camera did not switch back to remote control");
+  get(remote_version);
+  set_raw(remote_version, le_bytes(supported_remote_version));
+  current_settings();
+  query(make_message(message_type::camera_capabilities));
+  start_remote();
+}
+
+std::optional<photo_info> camera::info(std::uint32_t number) {
+  auto const reply = query(make_message(message_type::image_info_by_index, le_bytes(number)));
+  if (!reply) return std::nullopt;
+  log(log_level::debug, "picture {}: {}", number, hex_format(*reply));
+  return parse_photo_info(*reply);
+}
+
+bool camera::download(std::uint32_t number, std::uint32_t size,
+                      std::function<bool(byte_view chunk)> const& sink) {
+  constexpr std::uint32_t max_chunk = 1024 * 1024;
+  bool const raw_log = control_.raw_log();
+  for (std::uint32_t offset = 0; offset < size;) {
+    byte_buffer parameters = le_bytes(number);
+    append_le(parameters, offset);
+    append_le(parameters, std::min(max_chunk, size - offset));
+    control_.set_raw_log(false);
+    auto const reply = query(make_message(message_type::full_image, std::move(parameters)));
+    control_.set_raw_log(raw_log);
+    if (!reply || reply->size() <= 8) return false;
+    auto const chunk = byte_view(*reply).subspan(8);
+    if (chunk.size() > size - offset) throw protocol_error("the camera sent too much data");
+    if (!sink(chunk)) return false;
+    offset += static_cast<std::uint32_t>(chunk.size());
+  }
+  return true;
 }
 
 }  // namespace fcwt
