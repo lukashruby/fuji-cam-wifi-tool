@@ -63,8 +63,22 @@ everything.
 
 VLC and OBS can open the live view as http://127.0.0.1:8899/stream
 
-The camera is expected at 192.168.0.1, set `FCWT_CAMERA_IP` to use another
-address, e.g. of a machine that forwards ports 55740-55742 to the camera.
+## Use it from your home network or anywhere
+
+A spare router with OpenWrt, MikroTik or DD-WRT can join the camera's Wi-Fi and
+forward it to your network, so that your computer stays online:
+
+    FCWT_CAMERA_IP=<address of the router> ./build/tool/fuji_cam_wifi_tool serve
+
+With a VPN or SSH this works from anywhere. See [docs/bridge.md](docs/bridge.md)
+for the setup. Do not forward the camera's ports from the internet, it has no
+password.
+
+## Why not USB?
+
+The X-T100 only offers its pictures over USB. Fujifilm does not list it for any
+of its tethering programs and libgphoto2 does not know it either, while other
+models such as the X-T3 can be controlled that way.
 
 ## Using live preview as a linux webcam
 
