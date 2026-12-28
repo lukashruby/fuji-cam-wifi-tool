@@ -38,7 +38,7 @@ struct shutter_speed {
   std::uint32_t value = 0;
 };
 std::string to_string(shutter_speed speed);
-double to_microseconds(shutter_speed speed);
+double to_microseconds(shutter_speed speed);  // 0 if it is not known
 
 struct current_properties {
   std::vector<property> camera_order;
@@ -50,6 +50,8 @@ struct current_properties {
 // Parses the camera's reply to a status request, throws protocol_error.
 current_properties parse_settings(byte_view packet);
 
-void print(current_properties const& settings);
+// The value as shown to the user, also for values that have no name.
+std::string describe(property code, std::uint32_t value);
+std::string to_text(current_properties const& settings);
 
 }  // namespace fcwt

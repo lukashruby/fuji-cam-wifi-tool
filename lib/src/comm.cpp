@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <optional>
 #include <system_error>
 #include <utility>
 
@@ -27,7 +28,8 @@ namespace fcwt {
 
 namespace {
 
-constexpr int connect_timeout_ms = 5000;
+constexpr std::chrono::milliseconds connect_timeout{5000};
+constexpr std::chrono::milliseconds interrupt_interval{100};
 constexpr std::size_t max_message_size = 64 * 1024 * 1024;
 constexpr std::size_t max_logged_bytes = 256;
 
@@ -35,7 +37,6 @@ constexpr std::size_t max_logged_bytes = 256;
 
 int last_error() { return WSAGetLastError(); }
 constexpr int interrupted = WSAEINTR;
-constexpr int shutdown_both = SD_BOTH;
 
 void init_socket_api() {
   struct winsock {
@@ -62,7 +63,6 @@ int poll_native(pollfd* fds, int timeout) { return WSAPoll(fds, 1, timeout); }
 
 int last_error() { return errno; }
 constexpr int interrupted = EINTR;
-constexpr int shutdown_both = SHUT_RDWR;
 
 void init_socket_api() {}
 
@@ -87,6 +87,30 @@ std::string describe(int error) {
   return std::format("{} ({})", std::system_category().message(error), error);
 }
 
+// Waits in short slices so that an interrupt is noticed. No timeout waits forever.
+bool wait_for(native_socket fd, short events, std::optional<std::chrono::milliseconds> timeout,
+              interrupt_check const& interrupt) {
+  using clock = std::chrono::steady_clock;
+  auto const start = clock::now();
+  while (true) {
+    if (interrupt && interrupt()) throw connection_error("interrupted");
+    auto slice = interrupt_interval;
+    if (timeout) {
+      auto const elapsed =
+          std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - start);
+      slice = std::clamp(*timeout - elapsed, std::chrono::milliseconds(0), slice);
+    }
+    pollfd waiting = {};
+    waiting.fd = fd;
+    waiting.events = events;
+    int const ready = poll_native(&waiting, static_cast<int>(slice.count()));
+    if (ready > 0) return true;
+    if (ready < 0 && last_error() != interrupted)
+      throw connection_error("waiting for the camera failed: " + describe(last_error()));
+    if (timeout && clock::now() - start >= *timeout) return false;
+  }
+}
+
 void log_local_address(native_socket fd) {
   sockaddr_in local = {};
   socklen_t length = sizeof(local);
@@ -99,13 +123,18 @@ void log_local_address(native_socket fd) {
 }  // namespace
 
 tcp_socket::tcp_socket(tcp_socket&& other) noexcept
-    : fd_(std::exchange(other.fd_, invalid_socket)), raw_log_(other.raw_log_) {}
+    : fd_(std::exchange(other.fd_, invalid_socket)),
+      raw_log_(other.raw_log_),
+      timeout_(other.timeout_),
+      interrupt_(std::move(other.interrupt_)) {}
 
 tcp_socket& tcp_socket::operator=(tcp_socket&& other) noexcept {
   if (this != &other) {
     close();
     fd_ = std::exchange(other.fd_, invalid_socket);
     raw_log_ = other.raw_log_;
+    timeout_ = other.timeout_;
+    interrupt_ = std::move(other.interrupt_);
   }
   return *this;
 }
@@ -114,8 +143,8 @@ void tcp_socket::close() noexcept {
   if (is_open()) close_native(std::exchange(fd_, invalid_socket));
 }
 
-void tcp_socket::shutdown() noexcept {
-  if (is_open()) ::shutdown(fd_, shutdown_both);
+bool tcp_socket::wait_readable(std::chrono::milliseconds timeout) const {
+  return is_open() && wait_for(fd_, POLLIN, timeout, interrupt_);
 }
 
 void tcp_socket::log_raw(char const* direction, byte_view data) const {
@@ -149,7 +178,10 @@ void tcp_socket::send_all(byte_view data) {
 void tcp_socket::receive_all(std::span<std::uint8_t> data) {
   if (!is_open()) throw connection_error("not connected");
   if (raw_log_) log(log_level::debug2, "RX fd={} waiting for {} bytes", fd_, data.size());
+  auto const timeout = timeout_.count() > 0 ? std::optional(timeout_) : std::nullopt;
   while (!data.empty()) {
+    if (!wait_for(fd_, POLLIN, timeout, interrupt_))
+      throw timeout_error("the camera does not answer");
     auto const received = ::recv(fd_, reinterpret_cast<char*>(data.data()),
 #ifdef _WIN32
                                  static_cast<int>(data.size()),
@@ -197,7 +229,7 @@ std::string camera_address() {
   return address && *address ? address : "192.168.0.1";
 }
 
-tcp_socket connect_to_camera(std::uint16_t port) {
+tcp_socket connect_to_camera(std::uint16_t port, interrupt_check interrupt) {
   init_socket_api();
 
   auto const address = camera_address();
@@ -221,11 +253,8 @@ tcp_socket connect_to_camera(std::uint16_t port) {
   set_nonblocking(fd, true);  // for the timeout
   ::connect(fd, reinterpret_cast<sockaddr const*>(&target), sizeof(target));
 
-  pollfd waiting = {};
-  waiting.fd = fd;
-  waiting.events = POLLOUT;
-  if (poll_native(&waiting, connect_timeout_ms) != 1)
-    throw connection_error(std::format("connecting to {}:{} timed out", address, port));
+  if (!wait_for(fd, POLLOUT, connect_timeout, interrupt))
+    throw timeout_error(std::format("connecting to {}:{} timed out", address, port));
 
   int error = 0;
   socklen_t length = sizeof(error);
@@ -237,6 +266,7 @@ tcp_socket connect_to_camera(std::uint16_t port) {
   set_nonblocking(fd, false);
   log(log_level::info, "Connection established {}:{} ({})", address, port, fd);
   log_local_address(fd);
+  result.set_interrupt(std::move(interrupt));
   return result;
 }
 

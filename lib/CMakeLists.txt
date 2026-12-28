@@ -4,6 +4,7 @@ add_library(fuji_cam_wifi
   src/comm.cpp
   src/log.cpp
   src/message.cpp
+  src/photo.cpp
   src/settings.cpp
 )
 target_include_directories(fuji_cam_wifi PUBLIC include)

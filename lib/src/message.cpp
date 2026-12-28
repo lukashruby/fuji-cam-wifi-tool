@@ -1,6 +1,5 @@
 #include "message.hpp"
 
-#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <utility>
@@ -12,7 +11,6 @@ namespace fcwt {
 namespace {
 
 constexpr std::uint16_t response_index = 3;
-constexpr std::uint16_t response_ok = 0x2001;
 
 std::uint32_t generate_message_id() {
   static std::atomic<std::uint32_t> counter;
@@ -30,6 +28,7 @@ std::string_view to_string(message_type type) {
     case message_type::shutter: return "shutter";
     case message_type::single_part: return "single_part";
     case message_type::two_part: return "two_part";
+    case message_type::end_remote: return "end_remote";
     case message_type::full_image: return "full_image";
     case message_type::camera_remote: return "camera_remote";
     case message_type::start_record: return "start_record";
@@ -71,14 +70,13 @@ bool is_response(byte_view packet) {
   return packet.size() >= 2 && byte_reader(packet).u16() == response_index;
 }
 
-bool is_success_response(std::uint32_t id, byte_view packet) {
-  byte_buffer expected;
-  append_le(expected, response_index);
-  append_le(expected, response_ok);
-  append_le(expected, id);
-  if (std::ranges::equal(expected, packet)) return true;
-  log(log_level::warn, "expected {}, received {}", hex_format(expected), hex_format(packet));
-  return false;
+std::uint16_t response_code(std::uint32_t id, byte_view packet) {
+  byte_reader reader(packet);
+  auto const index = reader.u16();
+  auto const code = reader.u16();
+  if (index != response_index || reader.u32() != id)
+    throw protocol_error("unexpected packet " + hex_format(packet));
+  return code;
 }
 
 }  // namespace fcwt

@@ -185,11 +185,13 @@ std::optional<std::string_view> find_name(property code, std::uint32_t value) {
   return it->name;
 }
 
+}  // namespace
+
 std::string describe(property code, std::uint32_t value) {
   switch (code) {
     case property::iso:
     case property::movie_iso: return to_string(iso_level{value});
-    case property::shutter_speed: return " " + to_string(shutter_speed{value});
+    case property::shutter_speed: return to_string(shutter_speed{value});
     case property::focus_point: return to_string(auto_focus_point::from_raw(value));
     case property::aperture: return to_string(f_number{value});
     case property::exposure_compensation:
@@ -201,8 +203,6 @@ std::string describe(property code, std::uint32_t value) {
   if (auto const name = find_name(code, value)) return std::string(*name);
   return std::format("{} ({} 0x{:x})", unknown_value, static_cast<std::int32_t>(value), value);
 }
-
-}  // namespace
 
 bool is_known_value(property code, std::uint32_t value) {
   return find_name(code, value).has_value();
@@ -240,6 +240,7 @@ std::string to_string(f_number aperture) {
 }
 
 double to_microseconds(shutter_speed speed) {
+  if (speed.value == 0xffffffff || (speed.value & shutter_value_mask) == 0) return 0;
   if (speed.value & shutter_flag_subsecond)
     return 1000.0 * (1000000.0 / (speed.value & shutter_value_mask));
   return 1000.0 * speed.value;
@@ -264,20 +265,22 @@ std::uint32_t current_properties::get(property code) const {
   return it == values.end() ? 0 : it->second;
 }
 
-void print(current_properties const& settings) {
-  print_out("camera settings:\n");
+std::string to_text(current_properties const& settings) {
+  std::string out;
+  out += "camera settings:\n";
 
   for (auto const code : settings.camera_order) {
     auto const value = settings.get(code);
     if (is_known(code)) {
-      print_out("\t{}: {}\n", to_string(code), describe(code, value));
+      out += std::format("\t{}: {}\n", to_string(code), describe(code, value));
     } else {
       byte_buffer raw_code;
       append_le(raw_code, std::to_underlying(code));
-      print_out("\t{} ({}): {}\n", to_string(property::unknown), hex_format(raw_code),
-                hex_format(le_bytes(value)));
+      out += std::format("\t{} ({}): {}\n", to_string(property::unknown), hex_format(raw_code),
+                         hex_format(le_bytes(value)));
     }
   }
+  return out;
 }
 
 }  // namespace fcwt

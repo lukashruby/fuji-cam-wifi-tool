@@ -79,7 +79,7 @@ struct capability {
 // Parses the camera's reply to message_type::camera_capabilities.
 std::vector<capability> parse_capabilities(byte_view packet);
 
-void print(std::vector<capability> const& capabilities);
+std::string to_text(std::vector<capability> const& capabilities);
 
 // Property values.
 

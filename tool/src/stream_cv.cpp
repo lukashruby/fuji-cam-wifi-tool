@@ -3,7 +3,9 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <format>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 
 #include <opencv2/opencv.hpp>
@@ -15,7 +17,7 @@
 #include <unistd.h>
 #endif
 
-#include "live.hpp"
+#include "commands.hpp"
 #include "log.hpp"
 
 namespace fcwt {
@@ -23,36 +25,28 @@ namespace fcwt {
 namespace {
 
 constexpr char window_name[] = "Display Window";
+constexpr int focus_columns = 15;  // 13 focus points and a border
+constexpr int focus_rows = 9;
 
 void on_mouse(int event, int x, int y, int, void* data) {
   if (event != cv::EVENT_LBUTTONDOWN) return;
 
   auto const window = cv::getWindowImageRect(window_name);
   if (window.width <= 0 || window.height <= 0) return;
-  auto const point_x =
-      static_cast<int>(static_cast<float>(x) / window.width * (2 + focus_points_x));
-  auto const point_y =
-      static_cast<int>(static_cast<float>(y) / window.height * (2 + focus_points_y));
+  auto const point_x = static_cast<int>(static_cast<float>(x) / window.width * (focus_columns));
+  auto const point_y = static_cast<int>(static_cast<float>(y) / window.height * (focus_rows));
 
-  // We are running on display thread
-  auto& state = *static_cast<session*>(data);
-  std::unique_lock const lock(state.mutex, std::chrono::milliseconds(10));
-  if (!lock) {
-    log(log_level::error, "Failed to get control mutex");
-    return;
-  }
   try {
-    state.set_focus(point_x, point_y);
-  } catch (std::exception const& error) {  // must not propagate through OpenCV
-    log(log_level::error, "Failed to set the focus point: {}", error.what());
-    state.cam.reset();
+    execute(*static_cast<engine*>(data), std::format("focus_point {} {}", point_x, point_y));
+  } catch (std::runtime_error const& error) {  // must not propagate through OpenCV
+    log(log_level::error, "{}", error.what());
   }
 }
 
 void draw_focus_point(cv::Mat& image, auto_focus_point point, cv::Scalar const& color) {
   if (point.x == 0 || point.y == 0) return;
-  auto const cell_width = static_cast<float>(image.cols) / (2 + focus_points_x);
-  auto const cell_height = static_cast<float>(image.rows) / (2 + focus_points_y);
+  auto const cell_width = static_cast<float>(image.cols) / (focus_columns);
+  auto const cell_height = static_cast<float>(image.rows) / (focus_rows);
   cv::rectangle(
       image,
       cv::Rect(static_cast<int>(point.x * cell_width), static_cast<int>(point.y * cell_height),
@@ -107,9 +101,9 @@ class v4l2_output {
 
 }  // namespace
 
-void stream_cv(std::stop_token stop, session& state, std::string const& v4l2_device) {
+void stream_cv(std::stop_token stop, engine& cam, live_view& live, std::string const& v4l2_device) {
   cv::namedWindow(window_name, cv::WINDOW_AUTOSIZE);
-  cv::setMouseCallback(window_name, on_mouse, &state);
+  cv::setMouseCallback(window_name, on_mouse, &cam);
 
 #ifdef __linux__
   std::optional<v4l2_output> output;
@@ -117,37 +111,25 @@ void stream_cv(std::stop_token stop, session& state, std::string const& v4l2_dev
   if (!v4l2_device.empty()) log(log_level::warn, "v4l2 devices are only supported on Linux");
 #endif
 
-  // closing the window ends the stream as well
-  std::stop_source closed;
-  std::stop_callback const forward(stop, [&closed] { closed.request_stop(); });
+  std::uint64_t previous = 0;
+  while (!stop.stop_requested() &&
+         cv::getWindowProperty(window_name, cv::WND_PROP_AUTOSIZE) != -1) {
+    cv::waitKey(1);
+    auto const frame = live.next(previous, std::chrono::milliseconds(100));
+    if (!frame) continue;
+    previous = frame->number;
 
-  bool focus_locked = false;
-  auto_focus_point requested, current;
-  for_each_frame(closed.get_token(), [&](byte_view jpeg) {
-    if (cv::getWindowProperty(window_name, cv::WND_PROP_AUTOSIZE) == -1) {
-      closed.request_stop();
-      return;
-    }
-
-    cv::Mat const raw(1, static_cast<int>(jpeg.size()), CV_8UC1,
-                      const_cast<std::uint8_t*>(jpeg.data()));
-    auto const image = cv::imdecode(raw, cv::IMREAD_COLOR);
+    auto const image = cv::imdecode(frame->jpeg, cv::IMREAD_COLOR);
     if (image.empty()) {
       log(log_level::warn, "couldn't decode image");
-      return;
+      continue;
     }
 
-    // keep the previous overlay while the shell is talking to the camera
-    if (std::unique_lock const lock(state.mutex, std::try_to_lock); lock) {
-      focus_locked = state.settings.get(property::focus_lock) == std::to_underlying(focus_lock::on);
-      requested = state.requested_focus_point;
-      current = auto_focus_point::from_raw(state.settings.get(property::focus_point));
-    }
     auto display = image.clone();
-    if (focus_locked) {
-      draw_focus_point(display, requested, cv::Scalar(128, 128, 128));
-      draw_focus_point(display, current, cv::Scalar(255, 255, 255));
-    }
+    auto const settings = cam.status().settings;
+    if (settings.get(property::focus_lock) == std::to_underlying(focus_lock::on))
+      draw_focus_point(display, auto_focus_point::from_raw(settings.get(property::focus_point)),
+                       cv::Scalar(255, 255, 255));
     cv::imshow(window_name, display);
 
 #ifdef __linux__
@@ -156,8 +138,7 @@ void stream_cv(std::stop_token stop, session& state, std::string const& v4l2_dev
       output->write(image);
     }
 #endif
-    cv::waitKey(1);
-  });
+  }
 
   cv::destroyAllWindows();
 }

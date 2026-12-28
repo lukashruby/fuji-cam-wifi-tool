@@ -28,6 +28,15 @@ void print_out(std::format_string<Args...> format, Args&&... args) {
   std::fputs(std::format(format, std::forward<Args>(args)...).c_str(), stdout);
 }
 
+// Hides everything but warnings and errors of the current thread.
+class quiet_scope {
+ public:
+  quiet_scope();
+  ~quiet_scope();
+  quiet_scope(quiet_scope const&) = delete;
+  quiet_scope& operator=(quiet_scope const&) = delete;
+};
+
 std::string hex_format(byte_view data);
 std::string ascii_format(byte_view data);
 
